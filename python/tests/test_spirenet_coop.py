@@ -127,6 +127,9 @@ def test_mixed_mining_empirical_bayes_prevents_low_count_4p_weight_spikes() -> N
     # 3P duplicate squads are included (~12% of 3P budget) and remain normalized with all distinct squads.
     from sts2_rl.spirenet_common import DUPLICATE_3P
     assert all(lu in w_map and w_map[lu] > 0 for lu in DUPLICATE_3P)
+    # Clamped hard-lineup mining must keep 2P distinct lineup weight ratios bounded so one weak role cannot starve the rest.
+    d2_weights = [w_map[lu] for lu in ALL_15_DISTINCT_2P]
+    assert max(d2_weights) / min(d2_weights) <= 3.5
 
 
 def test_paired_eval_mcnemar_and_seat_kl_event_smoothing() -> None:
@@ -432,7 +435,7 @@ def test_2p_weak_lineup_a8_bridge_and_fork_polish_policy(tmp_path: Path) -> None
     assert cfg_wsl["actor"]["report_interval"] == pytest.approx(5.0)
     assert cfg_wsl["hosts"]["transport"] == ("pipe" if sys.platform == "linux" else "stdio")
     assert cfg_wsl["hosts"]["envs_per_actor"] == 76
-    assert cfg_wsl["hosts"]["start_timeout"] == pytest.approx(360.0)
+    assert cfg_wsl["hosts"]["start_timeout"] == pytest.approx(600.0)
     assert cfg_wsl["actor"]["max_batch"] == 64
     assert cfg_wsl["actor"]["min_group"] == 28
     assert cfg_wsl["learner"]["confident_unbiased_mode"] == "state_only"
@@ -771,6 +774,61 @@ def test_target_2p_win_rate_in_mixed_mode(
     assert offsets == ([1, 2001] if expect_goal else [1])
 
 
+def test_target_2p_win_rate_promotes_best_by_2p_when_3p_4p_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sts2_rl import spirenet_coop_autopilot as ap
+
+    run_dir = tmp_path / "run"
+    (run_dir / "ckpt").mkdir(parents=True)
+    (run_dir / "ckpt" / "latest.pt").write_bytes(b"new_model")
+    (run_dir / "ckpt" / "best_coop_4p_a10.pt").write_bytes(b"old_model")
+    (run_dir / "ckpt" / "best_coop_4p_a10.eval.json").write_text(json.dumps({
+        "win_rate": 0.845,
+        "mean_floor": 44.78,
+        "by_party": {
+            "2p": {"games": 160, "wins": 105, "win_rate": 0.6562, "mean_floor": 42.99},
+            "3p": {"games": 100, "wins": 95, "win_rate": 0.95, "mean_floor": 45.49},
+            "4p": {"games": 140, "wins": 138, "win_rate": 0.9857, "mean_floor": 46.33},
+        },
+    }), encoding="utf-8")
+    (run_dir / "metrics.jsonl").write_text(json.dumps({"kind": "learner", "updates": 600, "samples_seen": 1}) + "\n", encoding="utf-8")
+    (run_dir / "autopilot_state.json").write_text(json.dumps({
+        "stage": "hard_lineup_mining_100pct", "profile": "full_universal_wsl", "best_eval_wr": 0.845, "best_eval_floor": 44.78,
+        "last_eval_updates": 0, "last_eval_time": 0.0, "eval_panel": "fixed1:mixed:400", "last_launch_time": time.time(),
+    }), encoding="utf-8")
+
+    # Matches u=2857: 2P improves 65.62% -> 67.5% while overall ties 84.5% with lower floor and 3P/4P stay safe.
+    def fake_eval(*, games: int, **_: object) -> dict[str, object]:
+        return {
+            "win_rate": 0.845,
+            "wins": 338,
+            "games": games,
+            "mean_floor": 44.49,
+            "elapsed_s": 1.0,
+            "by_party": {
+                "2p": {"games": 160, "wins": 108, "win_rate": 0.675, "mean_floor": 42.6},
+                "3p": {"games": 100, "wins": 92, "win_rate": 0.92, "mean_floor": 45.19},
+                "4p": {"games": 140, "wins": 138, "win_rate": 0.9857, "mean_floor": 46.15},
+            },
+        }
+
+    published: list[str] = []
+    monkeypatch.setattr(ap, "_run_blind_eval_subprocess", fake_eval)
+    monkeypatch.setattr(ap, "_spire_train_pids", lambda *_: [1])
+    monkeypatch.setattr(ap, "publish", lambda *_: published.append("ok") or "saved")
+    monkeypatch.setattr(ap, "_ensure_tb_bridge", lambda *_: None)
+    monkeypatch.setattr("sys.argv", [
+        "autopilot", "--run-name", "run", "--run-root", str(tmp_path), "--profile", "full_universal_wsl", "--party-mode", "mixed",
+        "--eval-games", "400", "--no-auto-tune", "--target-2p-win-rate", "0.80", "--once",
+    ])
+    assert ap.main() == 0
+    assert (run_dir / "ckpt" / "best_coop_4p_a10.pt").read_bytes() == b"new_model"
+    assert published == ["ok"]
+    st = json.loads((run_dir / "autopilot_state.json").read_text(encoding="utf-8"))
+    assert st["best_eval_2p_wr"] == pytest.approx(0.675)
+
+
 def test_curriculum_ignores_shutdown_and_lost_episodes() -> None:
     eps = (
         [{"ep_source": "normal", "ascension": 10, "lineup": "IRONCLAD+SILENT", "result": "win", "floor": 46}] * 10
@@ -1014,6 +1072,9 @@ def test_mixed_focus_2p_curriculum_and_3p_4p_dip_guard() -> None:
     assert by_n[4] == pytest.approx(0.065, abs=5e-3)
     assert diag["target_step_shares"] == {"2p": pytest.approx(0.72), "3p": pytest.approx(0.14), "4p": pytest.approx(0.14)}
     assert sum(1 for lu, _ in samp["lineups"] if len(lu.split("+")) == 2) == 21  # includes mirror pairs
+    # 2P mirrors are capped to 12% of the 2P budget so 88% stays on the 15 distinct target pairs.
+    mirror_2p_w = sum(w for lu, w in samp["lineups"] if len(lu.split("+")) == 2 and len(set(lu.split("+"))) == 1)
+    assert mirror_2p_w / by_n[2] == pytest.approx(0.12, abs=3e-3)
 
     _, samp_no_solo, _ = compute_curriculum_stage_and_sampling(
         steady, current_stage="hard_lineup_mining_100pct", best_eval_wr=0.845, party_mode="mixed",

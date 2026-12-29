@@ -203,8 +203,9 @@ def test_run_manifest_keeps_every_config_and_uncommitted_changes(
 
 def test_universal_wsl_profile_sets_vram_cap_actor_graph_limit_and_retired_distil(tmp_path: Path) -> None:
     pol = resolve_preset_triad("full_universal_wsl")[2]
-    assert pol["default_lr"] == pytest.approx(5.5e-6)
-    assert pol["auto_tune_targets"]["macro_entropy_ranges"]["1"][0] == pytest.approx(0.025)
+    assert pol["default_lr"] == pytest.approx(1.0e-5)
+    assert pol["auto_tune_targets"]["macro_entropy_ranges"]["1"][0] == pytest.approx(0.03)
+    assert pol["auto_tune_targets"]["max_p_hard"] == pytest.approx(0.22)
     cfg = build_coop_config(
         run_name="test_u_wsl",
         run_root=tmp_path,
@@ -223,16 +224,32 @@ def test_universal_wsl_profile_sets_vram_cap_actor_graph_limit_and_retired_disti
         v22_shared=True,
     )
     assert cfg["hosts"]["envs_per_actor"] == 48
+    assert cfg["hosts"]["start_timeout"] == pytest.approx(600.0)
+    assert cfg["actor"]["max_batch"] == 48
     assert cfg["actor"]["max_graphs"] == 64
     assert cfg["actor"]["min_group"] == 16
     assert cfg["actor"]["max_wait_ms"] == pytest.approx(6.0)
+    assert cfg["learner"]["iteration_samples"] == 49152
+    assert cfg["ppo"]["minibatch"] == 8192
     assert cfg["learner"]["cuda_mem_fraction"] == pytest.approx(0.80)
-    assert cfg["learner"]["ring_capacity_samples"] == 65536
+    assert cfg["learner"]["ring_capacity_samples"] == 98304
+    assert cfg["learner"]["acting_weights"] == "ema"
     assert cfg["ppo"]["seat_distil_coef"] == pytest.approx(0.0)
     assert cfg["ppo"]["seat_distil_dir"] == ""
-    assert cfg["hard_case"]["fork_floor_min"] == 24
+    assert "random_ban" not in cfg
+    assert cfg["model"]["random_ban_input"] is True
+    assert cfg["hard_case"]["p_hard"] == pytest.approx(0.22)
+    assert cfg["hard_case"]["p_fork"] == pytest.approx(0.60)
+    assert cfg["hard_case"]["fork_bank_size"] == 6
+    assert cfg["hard_case"]["max_replays"] == 2
+    assert cfg["hard_case"]["fork_floor_min"] == 20
     assert cfg["hard_case"]["seed_min_floor"] == 4
-    assert cfg["ppo"]["lr"] == pytest.approx(5.5e-6)
-    assert cfg["ppo"]["ent_coef"] == pytest.approx(0.00035)
-    assert cfg["ppo"]["ema_decay"] == pytest.approx(0.995)
+    assert cfg["hard_case"]["rare_fork_prob"] == pytest.approx(0.04)
+    assert cfg["ppo"]["lr"] == pytest.approx(1.0e-5)
+    assert cfg["ppo"]["fool_mech_lr_mult"] == pytest.approx(1.20)
+    assert cfg["ppo"]["coop_control_lr_mult"] == pytest.approx(1.15)
+    assert pol["role_control_lr_mult"] == pytest.approx(1.10)
+    assert cfg["ppo"]["ent_coef"] == pytest.approx(0.0018)
+    assert cfg["ppo"]["ema_decay"] == pytest.approx(0.997)
+    assert cfg["ppo"]["combat_temperature"] == pytest.approx(0.80)
 

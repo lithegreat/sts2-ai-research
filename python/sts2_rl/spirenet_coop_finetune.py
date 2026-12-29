@@ -459,7 +459,7 @@ def build_coop_config(
             ),
             "extra_args": [],
             "envs_per_actor": hw["envs_per_actor"],
-            "start_timeout": 360.0,
+            "start_timeout": 600.0 if (hw.get("actor_compile", False) or hw.get("compile", False)) else 360.0,
             "reset_timeout": 90.0,
             "step_timeout": 90.0,
             "max_restarts": 5,

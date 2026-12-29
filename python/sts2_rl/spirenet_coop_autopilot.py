@@ -876,10 +876,13 @@ def compute_curriculum_stage_and_sampling(
                 wr_lu = (sum(hist) + prior_n * wr_g) / (n_lu + prior_n)
                 fl_lu = (sum(fl_hist) + prior_n * fl_g) / (n_lu + prior_n)
                 floor_deficit = max(0.0, (46.0 - fl_lu) / 46.0)
-                w = max(0.20, ((1.05 - wr_lu) ** 1.3) * (1.0 + 0.55 * floor_deficit))
+                w = max(0.20, ((1.05 - wr_lu) ** 0.85) * (1.0 + 0.35 * floor_deficit))
                 raw_w.append((lu, w))
-            tot = sum(w for _, w in raw_w) or 1.0
-            return [[lu, round(group_budget * (w / tot), 5)] for lu, w in raw_w]
+            mean_w = (sum(w for _, w in raw_w) / len(raw_w)) if raw_w else 1.0
+            lo_w, hi_w = 0.55 * mean_w, 1.85 * mean_w
+            clamped_w = [(lu, min(hi_w, max(lo_w, w))) for lu, w in raw_w]
+            tot = sum(w for _, w in clamped_w) or 1.0
+            return [[lu, round(group_budget * (w / tot), 5)] for lu, w in clamped_w]
 
         # Dynamically adapt 2P/3P/4P budgets. In focus_2p mode (unified Universal COOP.snm), allocate directly
         # in *decision-step* space (~72% 2P / 14% 3P / 14% 4P of co-op gradient steps, auto-boosting 3P/4P if
@@ -915,7 +918,10 @@ def compute_curriculum_stage_and_sampling(
                 "target_step_shares": {"2p": round(step_s2, 4), "3p": round(step_s3, 4), "4p": round(step_s4, 4)},
                 "avg_decisions": {"2p": round(avg_dec_2, 1), "3p": round(avg_dec_3, 1), "4p": round(avg_dec_4, 1)},
             }
-            squads_2p = ALL_21_RANDOM_2P
+            lineups_2p = (
+                _mine_group(ALL_15_DISTINCT_2P, a10_2p_mine, b2 * 0.88)
+                + _mine_group(DUPLICATE_2P, a10_2p_mine, b2 * 0.12)
+            )
         else:
             wr2 = wr10_2p if n10_2p >= 12 else 0.15
             wr3 = wr10_3p if n10_3p >= 12 else 0.35
@@ -925,10 +931,10 @@ def compute_curriculum_stage_and_sampling(
             raw_b4 = max(0.22, min(0.45, 0.25 + 0.25 * (1.0 - wr4)))
             b_sum = raw_b2 + raw_b3 + raw_b4
             b2, b3, b4 = coop_share * raw_b2 / b_sum, coop_share * raw_b3 / b_sum, coop_share * raw_b4 / b_sum
-            squads_2p = ALL_15_DISTINCT_2P
+            lineups_2p = _mine_group(ALL_15_DISTINCT_2P, a10_2p_mine, b2)
 
         lineups = (
-            _mine_group(squads_2p, a10_2p_mine, b2)
+            lineups_2p
             + _mine_group(ALL_20_DISTINCT_3P, a10_3p_mine, b3 * 0.88)
             + _mine_group(DUPLICATE_3P, a10_3p_mine, b3 * 0.12)
             + _mine_group(ALL_21_RANDOM_4P, a10_4p_mine, b4)
@@ -1133,16 +1139,17 @@ def run_blind_eval_4p_a10(
     jobs = _order_eval_jobs_lpt(jobs[lo:hi])
     n_run = len(jobs)
 
+    # Short-lived blind eval subprocesses pay 4-10 min of TorchInductor compile/deserialization overhead
+    # on multi-module networks when compile_model=True; CUDA graphs alone saturate inference immediately.
+    # Opt back in with STS2_EVAL_COMPILE=1 if benchmarking very large panels.
     compile_eval = (
-        specialists_dir is None
+        os.environ.get("STS2_EVAL_COMPILE", "").strip().lower() in ("1", "true", "yes")
+        and specialists_dir is None
         and device_str.startswith("cuda")
         and workers > 8
         and sys.platform == "linux"
     )
-    # Compiled multi-module evals deserialize TorchInductor caches / capture new bucket graphs lazily on
-    # the first batches, which can exceed 90s; give hosts generous reset/step timeouts so they never drop
-    # at floor 0 with HostTimeout during warmup.
-    eval_timeout_s = 600.0 if compile_eval else 90.0
+    eval_timeout_s = 600.0 if compile_eval else 120.0
     hsec = HostSection(
         real=True,
         real_config=str(default_real_host_config(search=False)),
@@ -1605,8 +1612,15 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
             state["sampling_initialized"] = True
 
         # 3c. Bounded closed-loop hyperparameter controllers -> zero-restart runtime_overrides.json
-        if not getattr(args, "no_auto_tune", False):
-            recent_trains = [row for row in metrics_tail if row.get("kind") == "train"]
+        # Wait until this launch has produced post-launch learner rows so we never auto-tune or
+        # trigger blind eval off pre-restart / pre-rollback metrics.jsonl tail entries.
+        launch_t = float(state.get("last_launch_time", 0.0))
+        has_fresh_learner = any(("t" not in r) or (float(r["t"]) >= launch_t) for r in recent_learners)
+        if not getattr(args, "no_auto_tune", False) and has_fresh_learner and uptime_since_launch >= 180.0:
+            recent_trains = [
+                row for row in metrics_tail
+                if row.get("kind") == "train" and (("t" not in row) or (float(row["t"]) >= launch_t))
+            ]
             cur_params: dict[str, Any] = {}
             cfg_file = run_dir / "coop_train_config.json"
             if cfg_file.exists():
@@ -1675,7 +1689,7 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
 
         # 4. Periodic strict blind eval on A10 4P random roles (disjoint eval seeds, greedy EMA).
         latest_ckpt = run_dir / "ckpt" / "latest.pt"
-        eval_due = eval_is_due(
+        eval_due = has_fresh_learner and eval_is_due(
             state,
             latest_updates=latest_updates,
             now=time.time(),
@@ -1716,9 +1730,18 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
                         _write_checkpoint_eval(best_pt, base)
                         state["best_eval_wr"] = float(base["win_rate"])
                         state["best_eval_floor"] = float(base["mean_floor"])
+                        base_2p = (base.get("by_party") or {}).get("2p") or {}
+                        if int(base_2p.get("games", 0)) > 0:
+                            state["best_eval_2p_wr"] = float(base_2p["win_rate"])
+                            state["best_eval_2p_floor"] = float(base_2p.get("mean_floor", 0.0))
+                        else:
+                            state.pop("best_eval_2p_wr", None)
+                            state.pop("best_eval_2p_floor", None)
                         log(f"PANEL BASELINE ({panel}): {best_pt.name} = {base['wins']}/{base['games']}, avg_floor = {base['mean_floor']:.1f}")
                     else:
                         state["best_eval_wr"], state["best_eval_floor"] = -1.0, 0.0
+                        state.pop("best_eval_2p_wr", None)
+                        state.pop("best_eval_2p_floor", None)
                     state["eval_panel"] = panel
 
                 stage1_games = int(getattr(args, "eval_stage1_games", 0) or 0)
@@ -1848,10 +1871,50 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
                     and "4p" in panel_bp and int(panel_bp["4p"].get("games", 0)) > 0
                     and float(panel_bp["4p"]["win_rate"]) < min_4p
                 )
-                higher_wr = (
-                    (wr > float(state["best_eval_wr"]))
-                    or (math.isclose(wr, float(state["best_eval_wr"])) and fl > float(state["best_eval_floor"]))
+                rank_by_2p = (
+                    args.party_mode == "mixed"
+                    and getattr(args, "target_2p_win_rate", None) is not None
+                    and "2p" in panel_bp
+                    and int(panel_bp["2p"].get("games", 0)) > 0
                 )
+                p2_wr = float(panel_bp["2p"]["win_rate"]) if rank_by_2p else -1.0
+                p2_fl = float(panel_bp["2p"].get("mean_floor", 0.0)) if rank_by_2p else 0.0
+                if rank_by_2p:
+                    best_2p_wr = state.get("best_eval_2p_wr")
+                    best_2p_fl = state.get("best_eval_2p_floor")
+                    if best_2p_wr is None:
+                        sidecar = best_pt.with_suffix(".eval.json")
+                        if sidecar.is_file():
+                            try:
+                                sc = json.loads(sidecar.read_text(encoding="utf-8"))
+                                sc_2p = (sc.get("by_party") or {}).get("2p") or {}
+                                if int(sc_2p.get("games", 0)) > 0:
+                                    best_2p_wr = float(sc_2p["win_rate"])
+                                    best_2p_fl = float(sc_2p.get("mean_floor", 0.0))
+                            except Exception:
+                                pass
+                    best_2p_wr_f = float(best_2p_wr) if best_2p_wr is not None else -1.0
+                    best_2p_fl_f = float(best_2p_fl) if best_2p_fl is not None else 0.0
+                    higher_wr = (
+                        (p2_wr > best_2p_wr_f)
+                        or (
+                            math.isclose(p2_wr, best_2p_wr_f)
+                            and (
+                                (wr > float(state["best_eval_wr"]))
+                                or (math.isclose(wr, float(state["best_eval_wr"])) and p2_fl > best_2p_fl_f)
+                                or (
+                                    math.isclose(wr, float(state["best_eval_wr"]))
+                                    and math.isclose(p2_fl, best_2p_fl_f)
+                                    and fl > float(state["best_eval_floor"])
+                                )
+                            )
+                        )
+                    )
+                else:
+                    higher_wr = (
+                        (wr > float(state["best_eval_wr"]))
+                        or (math.isclose(wr, float(state["best_eval_wr"])) and fl > float(state["best_eval_floor"]))
+                    )
                 if (not early_stopped) and higher_wr and (regressed_3p or regressed_4p):
                     log(
                         f"Skipping new best (WR={wr*100:.1f}%): non-regression guard blocked promotion "
@@ -1862,6 +1925,9 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
                 if is_new_best:
                     state["best_eval_wr"] = wr
                     state["best_eval_floor"] = fl
+                    if rank_by_2p:
+                        state["best_eval_2p_wr"] = p2_wr
+                        state["best_eval_2p_floor"] = p2_fl
                     shutil.copy2(latest_ckpt, best_pt)
                     _write_checkpoint_eval(best_pt, panel_summary)
                     try:

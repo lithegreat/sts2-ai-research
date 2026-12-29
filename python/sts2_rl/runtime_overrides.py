@@ -568,10 +568,11 @@ def compute_closed_loop_overrides(
     cur_p_hard = float(current_params.get("p_hard", 0.12))
     cur_lr = float(current_params.get("lr", 2.5e-5))
     cur_kl = float(current_params.get("kl_lr_target", 0.0065))
+    max_p_hard = float(tgt.get("max_p_hard", 0.30))
     if best_eval_wr >= 0.55:
-        target_ph, target_lr, target_kl = 0.30, 1.5e-5, 0.0055
+        target_ph, target_lr, target_kl = min(0.30, max_p_hard), 1.5e-5, 0.0055
     elif best_eval_wr >= 0.35:
-        target_ph, target_lr, target_kl = 0.20, 2.0e-5, 0.0060
+        target_ph, target_lr, target_kl = min(0.20, max_p_hard), 2.0e-5, 0.0060
     else:
         target_ph, target_lr, target_kl = cur_p_hard, cur_lr, cur_kl
 

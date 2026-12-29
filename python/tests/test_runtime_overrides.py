@@ -434,3 +434,26 @@ def test_seat_distil_v_coef_override_and_shop_uniform_kl_cooldown() -> None:
     )
     assert dict(patch["uniform_kl_by_kind"])[7] < 0.0015
     assert any("uniform_kl" in r for r in reasons)
+
+
+def test_max_p_hard_target_caps_milestone_escalation() -> None:
+    trains = [{"envs_alive": 48, "combat_nonargmax": 0.22}] * 5
+    patch, _ = compute_closed_loop_overrides(
+        recent_trains=trains,
+        recent_learners=[{"kept": 38000, "samples": 49152}] * 5,
+        current_params={
+            "combat_temperature": 0.80,
+            "p_hard": 0.22,
+            "lr": 1.0e-5,
+            "kl_lr_target": 0.0040,
+            "confident_tau": 0.93,
+            "confident_keep": 0.35,
+        },
+        latest_update=400,
+        last_tune_update=300,
+        best_eval_wr=0.845,
+        targets={"combat_nonargmax_range": [0.16, 0.30], "kept_ratio_range": [0.70, 0.88], "max_p_hard": 0.22},
+        cooldown_updates=50,
+    )
+    assert "p_hard" not in patch
+
