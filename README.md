@@ -7,7 +7,6 @@ The player mod that ships these models lives in [lithegreat/sts2-ai](https://git
 
 ```bash
 git submodule update --init --recursive
-git -C third_party/spirenet apply ../../patches/spirenet-seat-distil-local.patch
 uv sync
 ```
 
