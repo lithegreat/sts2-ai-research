@@ -202,12 +202,15 @@ def test_run_manifest_keeps_every_config_and_uncommitted_changes(
 
 
 def test_universal_wsl_profile_sets_vram_cap_actor_graph_limit_and_retired_distil(tmp_path: Path) -> None:
+    pol = resolve_preset_triad("full_universal_wsl")[2]
+    assert pol["default_lr"] == pytest.approx(5.5e-6)
+    assert pol["auto_tune_targets"]["macro_entropy_ranges"]["1"][0] == pytest.approx(0.025)
     cfg = build_coop_config(
         run_name="test_u_wsl",
         run_root=tmp_path,
         ascension=10,
         profile_name="full_universal_wsl",
-        lr=8.0e-6,
+        lr=pol["default_lr"],
         max_updates=100,
         duration_s=None,
         use_fool_mech=True,
@@ -221,9 +224,15 @@ def test_universal_wsl_profile_sets_vram_cap_actor_graph_limit_and_retired_disti
     )
     assert cfg["hosts"]["envs_per_actor"] == 48
     assert cfg["actor"]["max_graphs"] == 64
+    assert cfg["actor"]["min_group"] == 16
+    assert cfg["actor"]["max_wait_ms"] == pytest.approx(6.0)
     assert cfg["learner"]["cuda_mem_fraction"] == pytest.approx(0.80)
     assert cfg["learner"]["ring_capacity_samples"] == 65536
     assert cfg["ppo"]["seat_distil_coef"] == pytest.approx(0.0)
     assert cfg["ppo"]["seat_distil_dir"] == ""
-    assert cfg["hard_case"]["fork_floor_min"] == 30
+    assert cfg["hard_case"]["fork_floor_min"] == 24
+    assert cfg["hard_case"]["seed_min_floor"] == 4
+    assert cfg["ppo"]["lr"] == pytest.approx(5.5e-6)
+    assert cfg["ppo"]["ent_coef"] == pytest.approx(0.00035)
+    assert cfg["ppo"]["ema_decay"] == pytest.approx(0.995)
 

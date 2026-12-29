@@ -172,6 +172,43 @@ def _mem_info_gb() -> dict[str, float]:
     return out
 
 
+def _trainer_swap_gb(trainer_pids: list[int]) -> float | None:
+    """Sum Linux VmSwap (in GiB) across ``spire.train`` and its direct child workers."""
+    if not sys.platform.startswith("linux") or not trainer_pids:
+        return None
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return None
+    roots = set(int(p) for p in trainer_pids)
+    total_kb = 0
+    found = False
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        ppid = -1
+        swap_kb = 0
+        for line in txt.splitlines():
+            if line.startswith("PPid:"):
+                try:
+                    ppid = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+            elif line.startswith("VmSwap:"):
+                try:
+                    swap_kb = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+        if pid in roots or ppid in roots:
+            total_kb += swap_kb
+            found = True
+    return round(total_kb / (1024.0 * 1024.0), 2) if found else None
+
+
 def _detect_run_processes(run_name: str) -> dict[str, Any]:
     """Inspect ``/proc`` on Linux to detect live trainer / autopilot / eval subprocesses for ``run_name``."""
     info: dict[str, Any] = {
@@ -376,6 +413,7 @@ def _health_lights(
     warmup_updates: int = 0,
     latest_updates: int = 0,
     swap_used_gb: float | None = None,
+    trainer_swap_gb: float | None = None,
     stepper: dict[str, Any] | None = None,
     macro_2p: dict[str, Any] | None = None,
     config_drift: list[str] | None = None,
@@ -448,12 +486,19 @@ def _health_lights(
         add("RLOO 兄弟命中", f"{rloo_rate * 100:.0f}%", lvl, "近 30 次更新触发兄弟分叉降方差的比例")
     if mem_avail_gb is not None:
         lvl = "ok" if mem_avail_gb >= 3.0 else ("warn" if mem_avail_gb >= 1.8 else "bad")
-        swap_txt = f" · Swap {swap_used_gb:.1f}GB" if isinstance(swap_used_gb, (int, float)) else ""
-        if isinstance(swap_used_gb, (int, float)) and swap_used_gb >= 3.0:
+        eff_swap = trainer_swap_gb if isinstance(trainer_swap_gb, (int, float)) else swap_used_gb
+        if isinstance(trainer_swap_gb, (int, float)):
+            sys_txt = f" / 系统 {swap_used_gb:.1f}GB" if isinstance(swap_used_gb, (int, float)) else ""
+            swap_txt = f" · 训练Swap {trainer_swap_gb:.1f}GB"
+            hint_txt = f"安全线 ≥3.0 GB 且训练 Swap <1.0 GB（含其它闲置进程{sys_txt}）"
+        else:
+            swap_txt = f" · Swap {swap_used_gb:.1f}GB" if isinstance(swap_used_gb, (int, float)) else ""
+            hint_txt = "安全线 ≥3.0 GB 且 Swap <1.5 GB"
+        if isinstance(eff_swap, (int, float)) and eff_swap >= 2.0:
             lvl = "bad"
-        elif isinstance(swap_used_gb, (int, float)) and swap_used_gb >= 1.5 and lvl == "ok":
+        elif isinstance(eff_swap, (int, float)) and eff_swap >= 1.0 and lvl == "ok":
             lvl = "warn"
-        add("系统可用内存", f"{mem_avail_gb:.1f} GB{swap_txt}", lvl, "安全线 ≥3.0 GB 且 Swap <1.5 GB")
+        add("系统可用内存", f"{mem_avail_gb:.1f} GB{swap_txt}", lvl, hint_txt)
     if macro_2p and macro_2p.get("macro_wr") is not None:
         f_txt = f" · 愚者 {macro_2p['fool_wr'] * 100:.1f}%" if macro_2p.get("fool_wr") is not None else ""
         nf_txt = f" · 非愚者 {macro_2p['nofool_wr'] * 100:.1f}%" if macro_2p.get("nofool_wr") is not None else ""
@@ -929,6 +974,7 @@ def build_dashboard_snapshot(
         if ("SwapTotal" in mem and "SwapFree" in mem)
         else None
     )
+    trainer_swap_gb = _trainer_swap_gb(proc["trainer_pids"])
     gpu = _gpu_info()
     latest_stepper = learners[-1].get("stepper") if (learners and isinstance(learners[-1].get("stepper"), dict)) else None
     latest_cuda_reserved = (
@@ -1052,6 +1098,7 @@ def build_dashboard_snapshot(
             "cuda_reserved_mb": latest_cuda_reserved,
             "stepper": latest_stepper,
             "swap_used_gb": swap_used_gb,
+            "trainer_swap_gb": trainer_swap_gb,
             "mem_gb": mem,
             "gpu": gpu,
         },
@@ -1073,6 +1120,7 @@ def build_dashboard_snapshot(
             warmup_updates=warmup_updates,
             latest_updates=latest_updates,
             swap_used_gb=swap_used_gb,
+            trainer_swap_gb=trainer_swap_gb,
             stepper=latest_stepper,
             macro_2p=macro_2p,
             config_drift=config_drift,

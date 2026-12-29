@@ -632,9 +632,14 @@ def assess_hardware_efficiency(
     ]
     recent_upd_s = statistics.median(dts[-5:]) if len(dts) >= 5 else None
     base_upd_s = state.get("hw_baseline_update_s")
-    if base_upd_s is None and len(dts) >= 6:
-        # Establish baseline once at least 6 post-warmup intervals have completed.
-        base_upd_s = round(statistics.median(dts[:12]), 2)
+    if len(dts) >= 8:
+        # Skip initial post-restart graph-capture intervals (dts[:4]) and track steady-state floor.
+        steady_med = round(statistics.median(dts[4:16]), 2)
+        if base_upd_s is None or (recent_upd_s is not None and recent_upd_s < float(base_upd_s) * 0.90):
+            base_upd_s = round(min(steady_med, recent_upd_s) if recent_upd_s is not None else steady_med, 2)
+            state["hw_baseline_update_s"] = base_upd_s
+    elif base_upd_s is None and len(dts) >= 6:
+        base_upd_s = round(statistics.median(dts), 2)
         state["hw_baseline_update_s"] = base_upd_s
 
     reasons: list[str] = []

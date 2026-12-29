@@ -46,7 +46,7 @@ python -m sts2_rl.spirenet_coop_finetune --profile full_2p --run-name spirenet_c
 # 5. WSL2 / Linux 2P A10 极速档位（28 GB WSL 内存上限下 76 个 1 核低抖动 Linux epoll 宿主 + online 采样 + 席位缩放熵 + POSIX midrun_fork 24–40 层分叉 / rare_fork / 兄弟局 RLOO 聚簇 + state_only 高置信过滤 + 双 CUDA Graphs）
 python -m sts2_rl.spirenet_coop_finetune --profile full_2p_wsl --run-name spirenet_coop_2p_v22_a10_all6
 
-# 6. 推荐：基于 SpireNet-Universal 的统一多人（2P/3P/4P → 单一 COOP.snm）WSL2 续训档位（`threads` 零 Swap 共享编译缓存拓扑 + 48 个 1 核低抖动 Linux `epoll` 宿主 + `24576` 步长 / `ring=65536` / `max_pending_steps=4096` + `micro_tokens=8192` + `cuda_mem_fraction=0.80` + `max_actor_graphs=64` + 废弃 CUDA Graph 池自动回收，稳守 12 GB WDDM 显存安全线；`focus_2p` 按实际决策步数归一化配额 ~72% 2P / 14% 3P / 14% 4P 步数（自动按实测单局步数反算局数权重）并硬守 3P ≥ 88% / 4P ≥ 92% 不退化；Act 1 Boss 14+ 种子重放与 30–44 层 Act 2/3 Boss 分叉 + RLOO；`autopilot` 内置 WDDM 换页/Swap/吞吐退化看门狗与 `seat_distil` 横盘自动退场）
+# 6. 推荐：基于 SpireNet-Universal 的统一多人（2P/3P/4P → 单一 COOP.snm）WSL2 续训档位（`threads` 零 Swap 共享编译缓存拓扑 + 48 个 1 核低抖动 Linux `epoll` 宿主 + `24576` 步长 / `ring=65536` / `max_pending_steps=4096` + `micro_tokens=8192` + `cuda_mem_fraction=0.80` + `max_actor_graphs=64` + 基于真实物理剩余显存的废弃 CUDA Graph 池自动回收，稳守 12 GB WDDM 显存安全线；`focus_2p` 按实际决策步数归一化配额 ~72% 2P / 14% 3P / 14% 4P 步数并硬守 3P ≥ 88% / 4P ≥ 92% 不退化；Act 1–3 全程 `seed_min_floor=4` 败种重放 + 24–44 层 Act 2/3 Boss 分叉 + RLOO；后期盆地精修 `lr=5.5e-6`、`lr_mult=1.0`、`ema_decay=0.995`、`MAP` 熵下限 `0.025` 防误拉随机选路；`autopilot` 内置 WDDM 换页/Swap/吞吐退化看门狗与 `seat_distil` 横盘自动退场）
 python -m sts2_rl.spirenet_coop_finetune --profile full_universal_wsl --run-name spirenet_coop_universal_a10_all6
 
 # 7. 纯 2P 专用（输出独立 COOP_2P.snm）基于 SpireNet-Universal 的 WSL2 续训档位
