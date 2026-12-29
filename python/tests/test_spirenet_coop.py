@@ -24,8 +24,7 @@ from sts2_rl.spirenet_common import (
     SPIRENET_PY,
 )
 from sts2_rl.eval_coop_vs_specialists import paired_summary
-from sts2_export.model_release import load_release
-from sts2_rl.coop_gate import publish_release, select_coop_models
+from sts2_rl.coop_gate import best_run_checkpoint, latest_entry, publish
 from sts2_rl.spirenet_coop_autopilot import (
     _linux_alive,
     _terminate_run_processes,
@@ -215,95 +214,55 @@ def test_stale_healthy_snapshot_is_refreshed_below_peak() -> None:
     assert stale is not None and stale["snapshot"] is True and stale["stale_refresh"] is True
 
 
-def test_coop_gate_ranks_checkpoints_by_their_own_eval(tmp_path: Path) -> None:
-    def make_run(run: str, name: str, records: list[dict[str, object]]) -> None:
-        run_dir = tmp_path / run
-        (run_dir / "ckpt").mkdir(parents=True)
-        (run_dir / "ckpt" / name).write_bytes(b"")
-        (run_dir / "autopilot_eval.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+def test_model_store_only_keeps_checkpoints_that_beat_it(tmp_path: Path) -> None:
+    import torch
 
-    def record(updates: int, wr: float, games: int = 24, **extra: object) -> dict[str, object]:
-        return {"updates": updates, "win_rate": wr, "wins": round(wr * games), "games": games, "mean_floor": 40.0, **extra}
+    universal = tmp_path / "universal.json"
+    universal.write_text(json.dumps({"eval": {
+        "games": 100, "wins": 79, "win_rate": 0.79, "by_party": {"2p": {"win_rate": 0.55}},
+    }}))
+    store = tmp_path / "models"
+    ckpt_dir = tmp_path / "runs" / "spirenet_coop_a10_all6" / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    best = ckpt_dir / "best_coop_4p_a10.pt"
 
-    # A higher score from a different update must not be credited to the saved checkpoint,
-    # and a short panel's higher point estimate must not outrank a long one.
-    make_run("spirenet_coop_2p_v22_a10_all6", "best_coop_2p_a10.pt", [record(7, 0.32, games=600), record(9, 0.9)])
-    make_run("spirenet_coop_2p_a10_all6", "best_coop_2p_a10.pt", [record(7, 0.375)])
-    updates = lambda _ckpt: 7
+    def save(updates: int) -> None:
+        torch.save({
+            "format": 1, "config": {}, "model": {"w": torch.zeros(1)}, "ema": {"w": torch.ones(1)},
+            "optimizer": {"big": 1}, "counters": {"updates": updates}, "extra": {"vocab": "a/path", "run": "r"},
+        }, best)
 
-    picked = select_coop_models(tmp_path, updates)
-    assert picked["coop"] is None
-    assert picked["coop_2p"]["win_rate"] == pytest.approx(0.32)
+    def record(updates: int, wins: int, games: int = 400, **extra: object) -> dict[str, object]:
+        return {"updates": updates, "games": games, "wins": wins, "win_rate": wins / games, "mean_floor": 40.0, **extra}
 
-    make_run("spirenet_coop_a10_all6", "best_coop_4p_a10.pt", [record(7, 0.6, by_party={"2p": {"win_rate": 0.5}})])
-    picked = select_coop_models(tmp_path, updates)
-    assert picked["coop"]["win_rate"] == pytest.approx(0.6)
-    assert picked["coop_2p"] is None  # the universal model is already better at 2P
+    save(7)
+    assert "universal" in publish(best, record(7, 280), "coop", store, manifest=universal)
+    assert not store.exists()
 
-    weights = tmp_path / "weights"
-    weights.mkdir()
-    (weights / "u.pt").write_bytes(b"pinned")
-    manifest = tmp_path / "universal.json"
-    pinned = {
-        "file": "u.pt", "url": "https://example.invalid/u.pt", "sha256": hashlib.sha256(b"pinned").hexdigest(),
-        "eval": record(1, 0.8, games=80),
-    }
-    manifest.write_text(json.dumps(pinned))
-    picked = select_coop_models(tmp_path, updates, weights, manifest)
-    assert picked["coop"]["checkpoint"] == str(weights / "u.pt")
-    assert "outcome_head" not in picked["coop"]
+    strong = record(7, 338, by_party={"2p": {"win_rate": 0.65}}, checkpoint="a/path")
+    assert publish(best, strong, "coop", store, dry_run=True, manifest=universal).startswith("would save coop-u7-")
+    assert not store.exists()
+    publish(best, strong, "coop", store, manifest=universal)
+    card = latest_entry(store, "coop")
+    stored = store / card["name"] / "best_coop_4p_a10.pt"
+    assert card["checkpoint"]["sha256"] == hashlib.sha256(stored.read_bytes()).hexdigest()
+    assert "checkpoint" not in card["eval"] and card["eval"]["wins"] == 338
+    slim = torch.load(stored, map_location="cpu", weights_only=True)
+    assert set(slim) == {"format", "config", "ema", "counters", "extra"} and slim["extra"] == {"run": "r"}
 
-    (tmp_path / "head.pt").write_bytes(b"head")
-    pinned["outcome_head"] = {"file": "head.pt", "sha256": hashlib.sha256(b"head").hexdigest()}
-    manifest.write_text(json.dumps(pinned))
-    assert select_coop_models(tmp_path, updates, weights, manifest)["coop"]["outcome_head"] == str(tmp_path / "head.pt")
+    # A short panel's higher point estimate must not outrank the long one.
+    save(8)
+    assert "not stronger" in publish(best, record(8, 21, games=24), "coop", store, manifest=universal)
+    with pytest.raises(ValueError, match="does not match"):
+        publish(best, record(9, 380), "coop", store, manifest=universal)
+    assert [p.name for p in store.iterdir()] == [card["name"]]
 
-    (tmp_path / "head.pt").write_bytes(b"altered")
-    with pytest.raises(ValueError, match="sha256"):
-        select_coop_models(tmp_path, updates, weights, manifest)
-    (tmp_path / "head.pt").write_bytes(b"head")
+    assert "already scores 65.0% in 2P" in publish(best, record(8, 240), "coop_2p", store, manifest=universal)
+    assert publish(best, record(8, 300), "coop_2p", store, manifest=universal).startswith("saved")
 
-    (weights / "u.pt").write_bytes(b"altered")
-    with pytest.raises(ValueError, match="sha256"):
-        select_coop_models(tmp_path, updates, weights, manifest)
-
-
-def test_release_manifest_hands_the_selected_models_to_packaging(tmp_path: Path) -> None:
-    weights = tmp_path / "weights"
-    weights.mkdir()
-    (weights / "u.pt").write_bytes(b"pinned")
-    pin = tmp_path / "universal.json"
-    pinned = {
-        "file": "u.pt", "sha256": hashlib.sha256(b"pinned").hexdigest(),
-        "eval": {"updates": 1, "games": 80, "wins": 40, "win_rate": 0.5, "mean_floor": 40.0},
-    }
-    pin.write_text(json.dumps(pinned))
-    run_root = tmp_path / "artifacts" / "runs"
-    release_path = tmp_path / "artifacts" / "coop_release.json"
-
-    fallback = load_release(release_path, weights, pin)
-    assert fallback["coop"]["checkpoint"] == str(weights / "u.pt")
-    assert "no training release manifest" in fallback["notes"][0]
-
-    run_dir = run_root / "spirenet_coop_a10_all6"
-    (run_dir / "ckpt").mkdir(parents=True)
-    best = run_dir / "ckpt" / "best_coop_4p_a10.pt"
-    best.write_bytes(b"trained")
-    record = {"updates": 7, "games": 80, "wins": 72, "win_rate": 0.9, "mean_floor": 45.0}
-    (run_dir / "autopilot_eval.jsonl").write_text(json.dumps(record) + "\n")
-    publish_release(run_root, weights, read_updates=lambda _ckpt: 7, manifest=pin)
-    released = load_release(release_path, weights, pin)
-    assert released["coop"]["checkpoint"] == str(best)
-    assert released["coop"]["sha256"] == hashlib.sha256(b"trained").hexdigest()
-
-    best.write_bytes(b"overwritten by a later best")
-    with pytest.raises(ValueError, match="has changed"):
-        load_release(release_path, weights, pin)
-
-    best.write_bytes(b"trained")
-    pin.write_text(json.dumps({**pinned, "sha256": "0" * 64}))
-    with pytest.raises(ValueError, match="another universal.json"):
-        load_release(release_path, weights, pin)
+    (ckpt_dir / "best_coop_4p_a10.eval.json").write_text(json.dumps(record(8, 360)))
+    found = best_run_checkpoint(tmp_path / "runs", "coop", read_updates=lambda _ckpt: 8)
+    assert found == (best, record(8, 360))
 
 
 def test_2p_curriculum_ramps_a5_a10_before_graduating() -> None:
@@ -605,11 +564,10 @@ def test_v22_graft_config_enables_all_shared_modules_and_reset_flags(tmp_path: P
         assert cfg["model"][mod] is True, f"missing v2.2 shared module {mod}"
 
 
-def test_v22_graft_prepare_and_export_snm(tmp_path: Path) -> None:
+def test_v22_graft_prepares_a_2p_run(tmp_path: Path) -> None:
     src = Path(__file__).resolve().parents[2] / "artifacts/runs/spirenet_coop_2p_a10_all6/ckpt/best_coop_2p_a10.pt"
     if not src.exists():
         pytest.skip("best_coop_2p_a10.pt not present")
-    from sts2_export.export_spirenet import export_spirenet_checkpoint
 
     cfg_path, seed_ckpt = prepare_seed_checkpoint_and_config(
         init_checkpoint=src,
@@ -624,9 +582,6 @@ def test_v22_graft_prepare_and_export_snm(tmp_path: Path) -> None:
         v22_graft=True,
     )
     assert cfg_path.exists() and seed_ckpt.exists()
-    snm = tmp_path / "COOP_2P_v22.snm"
-    export_spirenet_checkpoint(seed_ckpt, snm, dtype="fp16", character="COOP_2P")
-    assert snm.exists() and snm.stat().st_size > 35 * 1024 * 1024
 
 
 def test_eval_time_trigger_needs_training_progress() -> None:
@@ -756,8 +711,7 @@ def test_target_win_rate_needs_confirmation_on_fresh_seeds(
     monkeypatch.setattr(ap, "_run_blind_eval_subprocess", fake_eval)
     monkeypatch.setattr(ap, "_spire_train_pids", lambda *_: [1])
     monkeypatch.setattr(ap, "_terminate_run_processes", lambda *_: stops.append(1) or True)
-    monkeypatch.setattr(ap, "_export_best_snm", lambda *_: None)
-    monkeypatch.setattr(ap, "publish_release", lambda *_: {"coop": None, "coop_2p": None})
+    monkeypatch.setattr(ap, "publish", lambda *_: "skipped")
     monkeypatch.setattr(ap, "_ensure_tb_bridge", lambda *_: None)
     monkeypatch.setattr("sys.argv", [
         "autopilot", "--run-name", "run", "--run-root", str(tmp_path), "--profile", "full_2p_wsl", "--party-mode", "2p",
@@ -805,8 +759,7 @@ def test_target_2p_win_rate_in_mixed_mode(
     monkeypatch.setattr(ap, "_run_blind_eval_subprocess", fake_eval)
     monkeypatch.setattr(ap, "_spire_train_pids", lambda *_: [1])
     monkeypatch.setattr(ap, "_terminate_run_processes", lambda *_: stops.append(1) or True)
-    monkeypatch.setattr(ap, "_export_best_snm", lambda *_: None)
-    monkeypatch.setattr(ap, "publish_release", lambda *_: {"coop": None, "coop_2p": None})
+    monkeypatch.setattr(ap, "publish", lambda *_: "skipped")
     monkeypatch.setattr(ap, "_ensure_tb_bridge", lambda *_: None)
     monkeypatch.setattr("sys.argv", [
         "autopilot", "--run-name", "run", "--run-root", str(tmp_path), "--profile", "full_universal_wsl", "--party-mode", "mixed",
@@ -899,8 +852,7 @@ def test_mixed_party_eval_skips_unstratified_stage1_early_stop(
     monkeypatch.setattr(ap, "_run_blind_eval_subprocess", fake_eval)
     monkeypatch.setattr(ap, "_spire_train_pids", lambda *_: [1])
     monkeypatch.setattr(ap, "_terminate_run_processes", lambda *_: True)
-    monkeypatch.setattr(ap, "_export_best_snm", lambda *_: None)
-    monkeypatch.setattr(ap, "publish_release", lambda *_: {"coop": None, "coop_2p": None})
+    monkeypatch.setattr(ap, "publish", lambda *_: "skipped")
     monkeypatch.setattr(ap, "_ensure_tb_bridge", lambda *_: None)
     monkeypatch.setattr("sys.argv", [
         "autopilot", "--run-name", "run", "--run-root", str(tmp_path), "--profile", "full_universal_wsl",

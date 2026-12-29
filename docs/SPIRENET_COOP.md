@@ -13,16 +13,14 @@
 | **三层声明式配置与留档** | `configs/coop/{hardware,rewards,policy}/`、`python/sts2_rl/coop_config.py` | 将硬件天花板、按阶段冻结的奖励契约与 PPO 探索策略解耦为 JSON 预设，支持 `--override` 严格覆写与 `manifest.json` / `config_history.jsonl` 自动留档。 |
 | **零重启热更新与闭环控制** | `python/sts2_rl/runtime_overrides.py` | 提供带硬边界校验的 `runtime_overrides.json` 热加载通道（支持 CLI 手调与 `autopilot` 4 个有界闭环控制器：战斗温度 / 宏观屏幕熵护栏 / 有效样本率 / 胜率阶段调度），无需重启 `SpireHost` 或重抓 CUDA Graph。 |
 | **微调启动器** | `python/sts2_rl/spirenet_coop_finetune.py` | 复用 `third_party/spirenet` 异步 PPO 栈（`spire.train`），支持 `--v22-graft` 零冷启动手术嫁接（无损保留 224 主干张量 + 挂载全部 8 个 `v2.2` 共享模块与 `coop_control_v1/v2` 多人协同控制模块，`rf=134216475`）、`--graft-coop-control` / `--graft-modules` / `--graft-all-roles`（支持 `--warm-graft` 从 v2.2 6 角色专精权重热初始化全部角色控制模块，完整保留权重/EMA/AdamW 状态）、`--swa-checkpoints` 窄窗 SWA 权平均、独立 `coop_control_lr_mult` / `role_control_lr_mult` 参数组与三层预设组合（含 `2p_a10_fork_polish` 中后期 Boss 分叉精修预设）。 |
-| **多人专精控制模块（`coop_control_v1` / `coop_control_v2`）** | `third_party/spirenet/py/spire/coop_control_v1.py`、`coop_control_v2.py`、`src/Sts2Rl.Inference/SpireNet/SpireNetModel.V22Coop.cs` | 零初始化残差模块：`v1`（4 分支：43 张 `MultiplayerOnly` 牌与出牌时序 + 席位承伤/致死/能量 + 敌人多人易伤/复读 Power + 火堆 `MEND` 救队友）+ `v2`（2 分支：基于公开 `Table.VARS` 的精确救活判定、`INTERCEPT` 双活判定、全队集火斩杀及 `FLANKING`/`KNOCKDOWN`/`TAG_TEAM`/`BELIEVE_IN_YOU` 翻转斩杀标志），单人局精确 `0.0` 短路，PyTorch 与纯 .NET 9 `.snm` 数值对齐 `< 5e-5`。 |
-| **自动驾驶监督器** | `python/sts2_rl/spirenet_coop_autopilot.py` | 围绕 `spire.train` 的无人值守闭环：通过原子写入 `sampling.json` 热更新 4 阶段课程与 2P 极弱阵容定向 A8 桥梁（`lineup_ascensions`）、按周期在独立子进程中执行严格盲测评估（支持 `--eval-pause-trainer` 独占 GPU/CPU 极速零争抢评估与 `--eval-device`）、自动导出 `best_COOP.snm` 并更新发布清单、进程崩溃/卡死看门狗及显存隔离。 |
+| **多人专精控制模块（`coop_control_v1` / `coop_control_v2`）** | `third_party/spirenet/py/spire/coop_control_v1.py`、`coop_control_v2.py`（纯 .NET 实现在 Mod 仓库） | 零初始化残差模块：`v1`（4 分支：43 张 `MultiplayerOnly` 牌与出牌时序 + 席位承伤/致死/能量 + 敌人多人易伤/复读 Power + 火堆 `MEND` 救队友）+ `v2`（2 分支：基于公开 `Table.VARS` 的精确救活判定、`INTERCEPT` 双活判定、全队集火斩杀及 `FLANKING`/`KNOCKDOWN`/`TAG_TEAM`/`BELIEVE_IN_YOU` 翻转斩杀标志），单人局精确 `0.0` 短路，PyTorch 与纯 .NET 9 `.snm` 数值对齐 `< 5e-5`。 |
+| **自动驾驶监督器** | `python/sts2_rl/spirenet_coop_autopilot.py` | 围绕 `spire.train` 的无人值守闭环：通过原子写入 `sampling.json` 热更新 4 阶段课程与 2P 极弱阵容定向 A8 桥梁（`lineup_ascensions`）、按周期在独立子进程中执行严格盲测评估（支持 `--eval-pause-trainer` 独占 GPU/CPU 极速零争抢评估与 `--eval-device`）、自动保存过门槛的最佳模型到 `models/`、进程崩溃/卡死看门狗及显存隔离。 |
 | **6 专精配对盲测基准** | `python/sts2_rl/eval_coop_vs_specialists.py` | 在 autopilot 固定面板上，将按席位路由的 6 个 SpireNet v2.2 专精模型与合作 checkpoint 逐局配对比较（见第四节）。 |
 | **训练 A/B 与吞吐对比** | `python/sts2_rl/train_ab.py` | 从同一 checkpoint 逐个运行只改指定键的变体，汇总吞吐、显存、采样胜率与可选盲测（见第四节）。 |
 | **联机胜率 / 层数输出头重训** | `python/sts2_rl/coop_outcome_heads.py`、`coop_outcome_monitor.py` | 冻结网络只训练 `aux_head`，并提供进度与达标监控（见第七节）。 |
 | **实时训练作战大屏** | `python/sts2_rl/coop_monitor.py` | 零外部依赖本地中文 Web 监控（默认 `http://127.0.0.1:8765`，每 5 秒自动刷新），同时兼容 2P / 3P / 4P / 混合训练：展示离目标胜率进度条、冷编译/训练/盲测状态与倒计时、红绿灯健康体检、6×6 双人热力图、全人数 6 角色胜率与最强/最弱阵容榜、爬塔生存漏斗、头号杀手 Boss 榜、盲测趋势及实时战报流。 |
 | **TensorBoard 桥接** | `python/sts2_rl/spirenet_tb_bridge.py` | 轻量零 PyTorch 写入器（`EventFileWriter`），实时尾部追踪 `metrics.jsonl`、`episodes.jsonl` 与 `autopilot_eval.jsonl`，输出与 `sts2_rl.train` 对齐的标签（含 4P A10 专用指标）。 |
 | **Steam 好友状态** | `python/sts2_rl/steam_presence.py` | 兼容 SpireNet 运行日志（回退读取 `episodes.jsonl` 并过滤 `ep_source == "normal"`），以紧凑单行与标准 46 层分母（`均XX/46层`）展示训练进度。 |
-| **联机让先护栏** | `src/Sts2Rl.Inference/CoopYieldGuard.cs` | 评估合作模型联合多席位概率，当队友有高优先级增益/减益/支援牌或药水待打时短暂暂停本地自动操作，并内置超时防死锁机制。 |
-| **存档重载护栏** | `src/Sts2Rl.Inference/SaveLoadGuard.cs` | 检测单人及多人队友 Save & Load（SL）、战斗/房间重载、楼层回退与联机重同步，提供重载后稳定宽限期并保护因重载瞬时失败而被暂停的自动模式。 |
 
 ---
 
@@ -156,12 +154,12 @@ python -m sts2_rl.spirenet_coop_autopilot --eval-only --party-mode mixed --check
    - `--target-win-rate 0.5` / `--target-2p-win-rate 0.8`：固定面板整体胜率（或 `mixed` 模式下的 **2P 分项胜率**，且要求 3P/4P 不退化）达到目标后，再用面板外的新种子跑一次同样局数的确认评估；两次都达标才写入 `GOAL_ACHIEVED.json`、保存 `ckpt/achieved_target_<mode>_a10.pt` 并停止训练，否则继续训练。
    - 磁盘占用：训练器每 25 次更新写一个约 312MB 的 `ckpt/u<updates>.pt`，autopilot 按写入时间只保留最近 `--keep-milestones` 个（默认 `8`，`0` 为全部保留），`crash-u*.pt` 只保留最近 2 个；`latest.pt`、`healthy_best.pt`、`best_coop_*.pt` 不受影响。要长期保留某个快照请改名或复制到别处。在 WSL2 中，虚拟磁盘 `ext4.vhdx` 只增不减，删除文件后 Windows 盘空间不会归还，需 `wsl --shutdown` 后手动压缩。
    - WSL2 常驻训练：Windows 侧没有打开的 WSL 终端时，发行版默认空闲 15 秒后关机（仅通过 VS Code tunnel 连接或后台进程不算活动），训练随之中断。训练期间保持一个 WSL 终端窗口，或在 Windows 的 `.wslconfig` 中设置 `[general] instanceIdleTimeout=-1`。
-3. **合作模型发布清单（`artifacts/coop_release.json`）**：
-   - `mixed` / `4p` 模式：每次刷新最佳模型保存 `best_coop_4p_a10.pt`，导出 `best_COOP.snm` 至运行目录，并更新发布清单。
-   - `2p` 模式：每次刷新最佳模型保存 `best_coop_2p_a10.pt`，导出 `best_COOP_2P.snm`，并更新发布清单。
-   - 自动驾驶不写入 `dist/`。要在本地试玩新模型，运行 `python scripts/package_player_mod.py`。
-   - 两种模式都还要求“打包选模”会选中这份新权重（例如胜过内置的通用权重），否则只留在运行目录；正式打包按下文“打包选模”规则重新导出。
-   - `best_coop_*.pt` 会被下一次最佳覆盖。发版脚本先把要发布的权重、当时的配置与 `config_history.jsonl` 复制到 `artifacts/models/<槽位>-u<步数>-<sha256>/`，并从该副本打包（见 [RELEASE.md](./RELEASE.md)）。`artifacts/` 不受 Git 跟踪，请另做异地备份。
+3. **本地模型库（`models/`，`coop_gate.py`）**：
+   - `mixed` / `4p` 模式刷新最佳时保存 `best_coop_4p_a10.pt`（槽位 `coop`），`2p` 模式保存 `best_coop_2p_a10.pt`（槽位 `coop_2p`）。
+   - 新权重过门槛才写入 `models/<槽位>-u<步数>-<sha256>/`：胜率的 95% Wilson 置信下界高于库中该槽位最新条目（避免小样本偶然高分胜出）；库中还没有 `coop` 条目时以固定的 SpireNet-Universal 盲测记录为门槛；`coop_2p` 还必须比合作模型的 2P 胜率高。
+   - 条目只含推理权重（去掉优化器等训练状态）、`card.json`（哈希、盲测成绩、本地化表哈希、研究 / spirenet / core 提交）以及当时的训练配置。写入是原子的，已有条目不覆盖、不删除；写库失败只记日志，不中断训练。
+   - 手动续训后运行 `python -m sts2_rl.coop_gate`（`--dry-run` 只预览）。
+   - [Mod 仓库](https://github.com/lithegreat/sts2-ai) 发版时读取模型库，默认从并列目录 `../sts2-ai-research/models` 读取。`models/` 不受 Git 跟踪（`git clean -x` 会删掉它），请另做备份。
 
 ---
 
@@ -221,22 +219,14 @@ python -m sts2_rl.spirenet_tb_bridge --run-dir ../artifacts/runs/spirenet_coop_a
 
 ---
 
-## 六、玩家端协同、模型路由与容错护栏
+## 六、内置通用合作权重与历史基线
 
-- **按人数合作模型路由（`CharacterModelResolver.ResolveCoopSnm`）**：联机时按 `playerCount` 依次查找 `models/COOP_{2P,3P}_<CHAR>.snm` / `models/<CHAR>_COOP_{2P,3P}.snm` → `models/COOP_{2P,3P}.snm` → `models/COOP_<CHAR>.snm` → `models/COOP.snm` → 单人专精 `models/<CHAR>.snm`（例如 2P 优先使用 `COOP_2P.snm`，3P/4P 使用 `COOP.snm`）。
-- **打包选模（`python/sts2_rl/coop_gate.py` → `artifacts/coop_release.json`）**：`coop_gate` 按各权重自身的盲测记录选取每个槽位最好的 `best_coop_*.pt`（按胜率的 95% Wilson 置信下界排序，避免小样本偶然高分胜出；2P 同时比较 v2.2 与旧版 run），连同固定的 SpireNet-Universal 一起比较；没有盲测记录的权重不入选。仅当 `COOP.snm` 实测 2P 胜率不低于 2P 专用模型时跳过 `COOP_2P.snm`。结果写入发布清单（权重路径、SHA-256、盲测记录）；自动驾驶每次刷新最佳模型时更新清单，手动续训后运行 `python -m sts2_rl.coop_gate`。
-  `scripts/package_player_mod.py` 与 `scripts/check_spirenet_and_release.py` 只读清单，不扫描训练目录：没有清单时使用固定的 Universal 权重并打印警告；清单中的权重已改动、或固定版本已更换时报错。可用 `--coop-manifest` 指定其他清单，`--coop-checkpoint` / `--coop-2p-checkpoint` 直接覆盖。
-- **内置通用合作权重（[SpireNet-Universal](https://github.com/plebrother/spirenet-universal)，MIT）**：`schemas/spirenet/universal_release.json` 固定来源、SHA-256 与盲测记录，权重取自子模块 `third_party/spirenet-universal/weights/`（`git submodule update --init third_party/spirenet-universal`），作为 `COOP` 槽候选参与上述排序；缺失或哈希不符时打包报错。它按 v0.114.0 词表训练（与 Mod 随包词表一致）。其原有胜率头与层数头在多人帧上失准，清单中的 `outcome_head`（`schemas/spirenet/universal_outcome_head.pt`，见第七节）在导出时替换这一个小输出头；没有它时导出写入 `multiseat_outcome_heads=false`。联机时 Mod 显示胜率、剩余层数和本地座位各选项的胜率变化。
+玩家端的模型路由、护栏与发版策略见 [Mod 仓库](https://github.com/lithegreat/sts2-ai)。
+
+- **通用合作权重（[SpireNet-Universal](https://github.com/plebrother/spirenet-universal)，MIT）**：`schemas/spirenet/universal_release.json` 固定来源、SHA-256 与盲测记录，权重取自子模块 `third_party/spirenet-universal/weights/`，是续训起点与模型库的首个门槛。它按 v0.114.0 词表训练。其原有胜率头与层数头在多人帧上失准，清单中的 `outcome_head`（`schemas/spirenet/universal_outcome_head.pt`，见第七节）用于替换这一个小输出头。
   - 2026-12-25 原版通用权重在本项目评估种子上、v0.115.0 宿主、PyTorch fp32：2P 161/272（59.2%）、3P 41/45、4P 60/63；同批 2P 配对 200 局胜 120 局，原 2P 合作模型胜 58 局。141 个真实多人帧上，纯 .NET 的 fp32 与 int8 首选动作均与 PyTorch 一致。
   - 2026-12-27 基于该权重继续微调的 `spirenet_coop_universal_a10_all6`（`u701`，`v0.3.1` 随包）400 局 A10 盲测总胜率 **82.0%**（328/400）：**2P** 60.6%（97/160；不含愚者 67.9% [74/109]，含愚者 45.1% [23/51]）、**3P** 91.0%（91/100；不含愚者 96.0% [48/50]，含愚者 86.0% [43/50]）、**4P** 100.0%（140/140；不含愚者 100.0% [47/47]，含愚者 100.0% [93/93]）。
   - 2026-12-28 同一运行续训到 `u2168`（`v0.3.4-rc.1` 随包）400 局盲测总胜率 **84.5%**（338/400）：**2P** 65.6%（105/160；不含愚者 71.6% [78/109]，含愚者 52.9% [27/51]）、**3P** 93.0%（93/100；不含愚者 96.0% [48/50]，含愚者 90.0% [45/50]）、**4P** 100.0%（140/140）。
-- **联机公平观测与悬浮角标修复（`Sts2Rl.SpireObs`）**：
-  - `RunContext.SeatScreen` / `SeatStatusBits` 通过公开 UI 可见同步器（`PeerInputSynchronizer`、`CombatManager`、`MapSelectionSynchronizer`、`EventSynchronizer`、`TreasureRoomRelicSynchronizer`、`RestSiteChoices`）补全多人各席位状态，消除原单人桩抛出的异常。
-  - `RoomDecisions` 填充多人地图、共享事件与宝箱遗物的 `SeatVotes`（并在联机宝箱房跳过 `Skip` 动作）。
-  - `SpireUiAnchors.Collect(..., localSeat)` 过滤为仅渲染本地席位动作的悬浮概率角标，确保联机同时保留队友动作用于 Co-op Yield 判断时界面角标依然准确。
-- **Co-op Yield（`CoopYieldGuard.cs`）**：默认触发阈值为队友动作概率 `>= 0.20`（结束回合让先 `>= 0.25`）、领先比例 `>= 1.15`（或队友正在战斗中选牌），超时上限 `10000ms`（避免 AFK 或分歧队友导致死锁，支持 `F7` 跳过）。
-- **Save & Load 韧性（`SaveLoadGuard.cs`）**：整局重载默认宽限期 `1200ms`，战斗重载默认宽限期 `800ms`，防止半同步帧期间误操作。
-- **发布策略**：Steam Workshop 可见性由 `scripts/release.py` 按版本号决定（正式版 `public`，预发布版 `friends_only`），打包产物随包分发 6 个 SpireNet 专精 `.snm` 权重与按上述规则选出的合作模型。上游 SpireNet 新版本由 GitHub Actions（`.github/workflows/upstream-check.yml`，对照 `schemas/spirenet/upstream_release.json`）每周检查；多人模型在本机运行 `scripts/check_spirenet_and_release.py` 发布，选中的合作权重有变化且达到 `--min-coop-4p-wr`（默认 `0.50`）或 `--min-coop-2p-wr`（默认 `0.45`）时才打包发布。
 
 ---
 

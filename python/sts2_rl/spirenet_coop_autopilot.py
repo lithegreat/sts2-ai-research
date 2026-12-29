@@ -8,8 +8,8 @@ Manages the full overnight self-improving loop around ``spire.train`` without re
    - Stage 4 (hard_lineup_mining_100pct): dynamic inverse-win-rate weighting on weak 4P A10 squads
 2. Periodic strict blind evaluation (disjoint eval seed domain >= 0x80000000, greedy EMA, random 4P A10)
    in a short-lived child process so VRAM is returned immediately after eval:
-   - Auto-exports ``best_COOP.snm`` to the run directory and refreshes the release manifest
-     (``artifacts/coop_release.json``) on every new best; the player mod folder is never written
+   - Saves every new best that beats the stored one into the local model store (``models/``), which the
+     mod repository reads when it is released
    - Escalates to a 50-game certification blind eval once 20-game eval reaches >= 90%
    - Stops cleanly and writes ``GOAL_ACHIEVED.json`` when 50/50 (100.0%) A10 4P random-role is certified
 3. Watchdog & idle-machine auto-upgrade:
@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .coop_config import PROFILE_PRESET_MAP, resolve_preset_triad
-from .coop_gate import publish_release
+from .coop_gate import publish
 from .runtime_overrides import (
     RUNTIME_OVERRIDES_FILENAME,
     compute_closed_loop_overrides,
@@ -1311,26 +1311,6 @@ def _run_blind_eval_subprocess(
     return json.loads(out_json.read_text(encoding="utf-8"))
 
 
-def _export_best_snm(checkpoint_path: Path, dst_path: Path) -> None:
-    env = dict(os.environ)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONPATH"] = str(REPO_ROOT / "python")
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        sys.executable,
-        "-m",
-        "sts2_export.export_spirenet",
-        "--checkpoint",
-        str(checkpoint_path),
-        "--output",
-        str(dst_path),
-        "--dtype",
-        "fp16",
-    ]
-    subprocess.run(cmd, env=env, check=True, **_subproc_quiet_kwargs())
-
-
 def _log_eval_tb(tb_dir: Path, summary: dict[str, Any], best_wr: float) -> None:
     # Eval metrics are written to autopilot_eval.jsonl and ingested cleanly by spirenet_tb_bridge.py
     # to keep a single, non-duplicated TensorBoard event file per run.
@@ -1884,16 +1864,10 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
                     state["best_eval_floor"] = fl
                     shutil.copy2(latest_ckpt, best_pt)
                     _write_checkpoint_eval(best_pt, panel_summary)
-                    _export_best_snm(best_pt, run_dir / ("best_COOP_2P.snm" if is_2p_mode else "best_COOP.snm"))
                     try:
-                        release = publish_release(args.run_root)
-                        selected = any(
-                            entry and Path(entry["checkpoint"]) == best_pt
-                            for entry in (release["coop"], release["coop_2p"])
-                        )
-                        published = "selected for packaging" if selected else "not selected: weaker than the packaged model"
-                    except (OSError, ValueError) as exc:
-                        published = f"release manifest not updated: {exc}"
+                        published = publish(best_pt, panel_summary, "coop_2p" if is_2p_mode else "coop")
+                    except Exception as exc:  # saving to the store must never stop training
+                        published = f"not saved to the model store: {exc!r}"
                     log(f"NEW BEST {mode_label} A10 MODEL! Saved {best_pt.name}, {published} (WR={wr*100:.1f}%, floor={fl:.1f})")
 
                 _log_eval_tb(run_dir / "tb", summary, float(state["best_eval_wr"]))
@@ -1964,7 +1938,6 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
                 if summary["games"] >= 50 and summary["wins"] == summary["games"]:
                     achieved_pt = run_dir / "ckpt" / "achieved_100pct_4p_a10.pt"
                     shutil.copy2(latest_ckpt, achieved_pt)
-                    _export_best_snm(achieved_pt, run_dir / "achieved_100pct_COOP.snm")
                     _atomic_write_json(run_dir / "GOAL_ACHIEVED.json", summary)
                     state["goal_achieved"] = True
                     _atomic_write_json(state_path, state)

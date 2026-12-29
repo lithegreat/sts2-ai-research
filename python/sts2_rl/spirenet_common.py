@@ -5,11 +5,11 @@ import itertools
 import sys
 from pathlib import Path
 
-from sts2_export import DEFAULT_LOC_JSON
-
 from .seeds import DOMAIN_BIT
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# Training observations and exported models must be encoded with the same tables.
+DEFAULT_LOC_JSON = REPO_ROOT / "third_party" / "sts2-ai-core" / "schemas" / "spirenet" / "fair-localization-eng.json"
 SPIRENET_ROOT = REPO_ROOT / "third_party" / "spirenet"
 SPIRENET_PY = SPIRENET_ROOT / "py"
 HOST_EXE = SPIRENET_ROOT / "host" / "out" / "bin" / "SpireHost" / "release" / (

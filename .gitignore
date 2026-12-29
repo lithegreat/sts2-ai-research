@@ -18,6 +18,8 @@ obj/
 runtime/
 .tools/
 artifacts/
+# Co-op models saved for mod releases; local only, back it up.
+models/
 dist/
 *.s2m
 *.snm

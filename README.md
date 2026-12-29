@@ -1,0 +1,36 @@
+# STS2 Co-op Research
+
+Multiplayer co-op training for the [SpireNet](https://github.com/YuuLuo/spirenet) model in Slay the Spire 2.
+The player mod that ships these models lives in [lithegreat/sts2-ai](https://github.com/lithegreat/sts2-ai).
+
+## Setup
+
+```bash
+git submodule update --init --recursive
+git -C third_party/spirenet apply ../../patches/spirenet-seat-distil-local.patch
+uv sync
+```
+
+Training also needs local files that are not in git: a copy of the game (`runtime/game`, linked from
+`third_party/spirenet/host/game`), the built SpireHost (`third_party/spirenet/host/out`) and, for distillation
+and grafting, the SpireNet specialist weights (`.tools/spirenet-weights`).
+
+## Use
+
+```bash
+cd python && ../.venv/bin/python -m pytest -q && cd ..
+PYTHONPATH=python .venv/bin/python -m sts2_rl.spirenet_coop_autopilot --run-name spirenet_coop_universal_a10_all6 --profile full_universal_wsl --party-mode mixed
+PYTHONPATH=python .venv/bin/python -m sts2_rl.coop_monitor --port 8765   # http://127.0.0.1:8765/
+```
+
+See [docs/SPIRENET_COOP.md](docs/SPIRENET_COOP.md) and [docs/MONITORING.md](docs/MONITORING.md) (Chinese).
+
+## Model store
+
+A new best model that passes the blind-eval gate is saved to `models/`. The directory is ignored by git, so back
+it up. The mod repository reads it from `../sts2-ai-research/models` when it is released; keep the two
+checkouts side by side or set `STS2_MODEL_STORE`.
+
+## License
+
+GPL-3.0-or-later. Third-party attributions: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

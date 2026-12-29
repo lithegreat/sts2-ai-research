@@ -1,7 +1,13 @@
-"""Pick the co-op checkpoints worth shipping, ranked by their recorded blind-eval results.
+"""Save co-op checkpoints that pass the blind-eval gate into the local model store.
 
-``python -m sts2_rl.coop_gate`` (also run by the autopilot on every new best) writes the selection to
-the release manifest read by the mod's packaging scripts, see ``sts2_export.model_release``.
+The autopilot calls :func:`publish` on every new best; ``python -m sts2_rl.coop_gate`` does the same by hand.
+The store (``models/``, ignored by git) is the only thing shared with the mod repository, which reads it
+when it is released. One entry::
+
+    models/coop-u<updates>-<sha12>/
+        card.json                  format, slot, file hashes, blind eval, source commits
+        best_coop_4p_a10.pt        inference weights only; the file name ends up inside the exported .snm
+        outcome_head.pt            only if the evaluated model uses a refitted win / floors head
 """
 from __future__ import annotations
 
@@ -9,14 +15,22 @@ import argparse
 import json
 import math
 import os
+import shutil
+import subprocess
+import tempfile
+import time
+from hashlib import file_digest
 from pathlib import Path
 from typing import Any, Callable
 
-from sts2_export.model_release import (
-    RELEASE_MANIFEST_NAME, UNIVERSAL_MANIFEST, file_sha256, pinned_universal,
-)
+from .spirenet_common import DEFAULT_LOC_JSON, DEFAULT_RUN_ROOT, REPO_ROOT
 
-from .spirenet_common import DEFAULT_RUN_ROOT, DEFAULT_UNIVERSAL_CKPT
+MODEL_STORE = Path(os.environ.get("STS2_MODEL_STORE") or REPO_ROOT / "models")
+# The third-party universal co-op checkpoint is the bar the first "coop" entry has to clear.
+UNIVERSAL_MANIFEST = REPO_ROOT / "schemas" / "spirenet" / "universal_release.json"
+CARD = "card.json"
+CARD_FORMAT = 1
+EVAL_KEYS = ("updates", "ascension", "games", "wins", "win_rate", "mean_floor", "by_party")
 
 # Slot -> (run directories, best checkpoint file name)
 SLOTS: dict[str, tuple[tuple[str, ...], str]] = {
@@ -26,6 +40,11 @@ SLOTS: dict[str, tuple[tuple[str, ...], str]] = {
         "best_coop_2p_a10.pt",
     ),
 }
+
+
+def file_sha256(path: str | Path) -> str:
+    with open(path, "rb") as handle:
+        return file_digest(handle, "sha256").hexdigest()
 
 
 def _checkpoint_updates(checkpoint: Path) -> int:
@@ -56,106 +75,163 @@ def checkpoint_eval(checkpoint: Path, read_updates: Callable[[Path], int] = _che
     return found
 
 
-def _wilson_lower(wins: int, games: int, z: float = 1.96) -> float:
-    p = wins / games
+def _wilson_lower(record: dict[str, Any], z: float = 1.96) -> float:
+    games = int(record["games"])
+    p = int(record.get("wins", 0)) / games
     spread = z * math.sqrt(p * (1 - p) / games + z * z / (4 * games * games))
     return (p + z * z / (2 * games) - spread) / (1 + z * z / games)
 
 
-def select_coop_models(
-    run_root: Path,
-    read_updates: Callable[[Path], int] = _checkpoint_updates,
-    weights_dir: Path | None = None,
-    manifest: Path = UNIVERSAL_MANIFEST,
-) -> dict[str, Any]:
-    """Best evaluated checkpoint per slot; unevaluated checkpoints are never shipped.
+def latest_entry(store: Path, slot: str) -> dict[str, Any] | None:
+    cards = [json.loads(path.read_text(encoding="utf-8")) for path in store.glob(f"*/{CARD}")
+             if not path.parent.name.startswith(".")]
+    return max((card for card in cards if card["slot"] == slot), key=lambda card: card["created"], default=None)
 
-    With ``weights_dir``, the pinned universal checkpoint is also a candidate for "coop".
 
-    Candidates are ranked by the 95% Wilson lower bound of their win rate, so a lucky short
-    panel cannot outrank a long one. The 2P model is dropped only when the universal model it
-    would replace has a measured 2P win rate at least as high.
+def rejection(store: Path, slot: str, record: dict[str, Any], manifest: Path = UNIVERSAL_MANIFEST) -> str | None:
+    """Why this evaluated model must not be saved, or None if it beats what is already there.
+
+    Models are compared by the 95% Wilson lower bound of their win rate, so a lucky short panel
+    cannot outrank a long one. A 2P model must also beat the co-op model it would replace in 2P.
     """
-    selected: dict[str, Any] = {}
-    notes: list[str] = []
-    records: dict[str, dict[str, Any]] = {}
-    for slot, (runs, file_name) in SLOTS.items():
-        found: list[tuple[Path, dict[str, Any]]] = []
-        for run in runs:
-            checkpoint = run_root / run / "ckpt" / file_name
-            if not checkpoint.is_file():
-                continue
-            record = checkpoint_eval(checkpoint, read_updates)
-            if record is None or not record.get("games"):
-                notes.append(f"{slot}: {checkpoint} has no blind-eval record, skipped")
-                continue
-            found.append((checkpoint, record))
-        if slot == "coop" and weights_dir is not None:
-            found.append(pinned_universal(weights_dir, manifest))
-        candidates: list[tuple[float, float, Path, dict[str, Any]]] = []
-        for checkpoint, record in found:
-            score = _wilson_lower(int(record.get("wins", 0)), int(record["games"]))
-            candidates.append((score, float(record.get("mean_floor", 0.0)), checkpoint, record))
-        if not candidates:
-            selected[slot] = None
+    if not record.get("games"):
+        return "no blind-eval record"
+    universal = json.loads(manifest.read_text(encoding="utf-8"))["eval"]
+    best = latest_entry(store, slot)
+    bar = best["eval"] if best else universal if slot == "coop" else None
+    if bar and _wilson_lower(record) <= _wilson_lower(bar):
+        name = best["name"] if best else "the universal model"
+        return f"not stronger than {name}"
+    if slot == "coop_2p":
+        coop = latest_entry(store, "coop")
+        fallback = ((coop["eval"] if coop else universal).get("by_party") or {}).get("2p")
+        if fallback and fallback["win_rate"] >= float(record["win_rate"]):
+            return f"the co-op model already scores {fallback['win_rate']:.1%} in 2P"
+    return None
+
+
+def _git_commit(path: Path) -> str | None:
+    try:
+        return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _copy_training_config(checkpoint: Path, folder: Path) -> None:
+    """The run's config history, plus the snapshot that was in effect when the checkpoint was saved."""
+    run_dir = checkpoint.parent.parent
+    history = run_dir / "config_history.jsonl"
+    if not history.is_file():
+        return
+    shutil.copyfile(history, folder / history.name)
+    saved_at = checkpoint.stat().st_mtime
+    prepared: dict[str, Any] = {}
+    for line in history.read_text(encoding="utf-8", errors="ignore").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
             continue
-        _, mean_floor, checkpoint, record = max(candidates, key=lambda c: (c[0], c[1]))
-        records[slot] = record
-        selected[slot] = {
-            "checkpoint": str(checkpoint),
-            "win_rate": float(record["win_rate"]),
-            "wins": int(record.get("wins", 0)),
-            "games": int(record["games"]),
-            "mean_floor": mean_floor,
-            "updates": int(record.get("updates", 0)),
-        }
-        if "outcome_head" in record:
-            selected[slot]["outcome_head"] = record["outcome_head"]
-
-    fallback_2p = (records.get("coop", {}).get("by_party") or {}).get("2p")
-    if selected.get("coop_2p") and fallback_2p and fallback_2p["win_rate"] >= selected["coop_2p"]["win_rate"]:
-        notes.append(
-            f"coop_2p: universal co-op model already scores {fallback_2p['win_rate']:.1%} in 2P "
-            f"(2P model {selected['coop_2p']['win_rate']:.1%}), 2P model not shipped"
-        )
-        selected["coop_2p"] = None
-    selected["notes"] = notes
-    return selected
+        if record.get("event") == "config_prepared" and record.get("t", 0) <= saved_at:
+            prepared = record
+    for name, saved_as in (
+        (f"configs/{prepared.get('config_hash')}.json", "config.json"),
+        (prepared.get("git_diff"), "uncommitted.patch"),
+    ):
+        if name and (run_dir / name).is_file():
+            shutil.copyfile(run_dir / name, folder / saved_as)
 
 
-def publish_release(
-    run_root: Path,
-    weights_dir: Path = DEFAULT_UNIVERSAL_CKPT.parent,
-    out: Path | None = None,
-    read_updates: Callable[[Path], int] = _checkpoint_updates,
+def publish(
+    checkpoint: Path,
+    record: dict[str, Any],
+    slot: str,
+    store: Path = MODEL_STORE,
+    dry_run: bool = False,
     manifest: Path = UNIVERSAL_MANIFEST,
-) -> dict[str, Any]:
-    """Select the models and write the release manifest, by default next to ``run_root``."""
-    release = select_coop_models(run_root, read_updates, weights_dir, manifest)
-    for slot in SLOTS:
-        if release[slot]:
-            release[slot]["sha256"] = file_sha256(release[slot]["checkpoint"])
-    release["universal_sha256"] = json.loads(manifest.read_text(encoding="utf-8"))["sha256"]
-    out = out or run_root.parent / RELEASE_MANIFEST_NAME
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".tmp")
-    tmp.write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, out)
-    return release
+) -> str:
+    """Save the checkpoint as a new store entry if it passes the gate; returns what happened."""
+    if reason := rejection(store, slot, record, manifest):
+        return f"not saved to the model store: {reason}"
+
+    import torch
+
+    source_sha = file_sha256(checkpoint)
+    name = f"{slot}-u{int(record.get('updates', 0))}-{source_sha[:12]}"
+    if (store / name).exists():
+        return f"already in the model store as {name}"
+    if dry_run:
+        return f"would save {name}"
+
+    source = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    updates = int(source.get("counters", {}).get("updates", -1))
+    if updates != int(record.get("updates", -2)) or file_sha256(checkpoint) != source_sha:
+        raise ValueError(f"{checkpoint} does not match the eval record (changed since it was evaluated?)")
+    weights = "ema" if source.get("ema") else "model"
+    slim = {key: source[key] for key in ("format", "config", "counters", weights) if key in source}
+    slim["extra"] = {key: value for key, value in source.get("extra", {}).items() if key not in ("vocab", "catalog")}
+
+    store.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix=".tmp-", dir=store))
+    try:
+        torch.save(slim, folder / checkpoint.name)
+        card: dict[str, Any] = {
+            "format": CARD_FORMAT,
+            "name": name,
+            "slot": slot,
+            "created": time.time(),
+            "checkpoint": {"file": checkpoint.name, "sha256": file_sha256(folder / checkpoint.name)},
+            "eval": {key: record[key] for key in EVAL_KEYS if key in record},
+            # Observations are encoded with these tables, so the mod has to export with the same ones.
+            "localization_sha256": file_sha256(DEFAULT_LOC_JSON),
+            "commits": {
+                "research": _git_commit(REPO_ROOT),
+                "spirenet": _git_commit(REPO_ROOT / "third_party" / "spirenet"),
+                "core": _git_commit(REPO_ROOT / "third_party" / "sts2-ai-core"),
+            },
+        }
+        if head := record.get("outcome_head"):
+            shutil.copyfile(head, folder / "outcome_head.pt")
+            card["outcome_head"] = {"file": "outcome_head.pt", "sha256": file_sha256(folder / "outcome_head.pt")}
+        _copy_training_config(checkpoint, folder)
+        (folder / CARD).write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
+        os.replace(folder, store / name)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return f"saved to the model store as {name}"
+
+
+def best_run_checkpoint(
+    run_root: Path, slot: str, read_updates: Callable[[Path], int] = _checkpoint_updates
+) -> tuple[Path, dict[str, Any]] | None:
+    """The strongest evaluated best checkpoint among the runs of a slot."""
+    runs, file_name = SLOTS[slot]
+    found = []
+    for run in runs:
+        checkpoint = run_root / run / "ckpt" / file_name
+        if not checkpoint.is_file():
+            continue
+        record = checkpoint_eval(checkpoint, read_updates)
+        if record and record.get("games"):
+            found.append((checkpoint, record))
+    return max(found, key=lambda item: (_wilson_lower(item[1]), item[1].get("mean_floor", 0.0)), default=None)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Select the co-op checkpoints to package and write the release manifest.")
+    ap = argparse.ArgumentParser(description="Save the best evaluated co-op checkpoints into the local model store.")
     ap.add_argument("--run-root", type=Path, default=DEFAULT_RUN_ROOT)
-    ap.add_argument("--weights-dir", type=Path, default=DEFAULT_UNIVERSAL_CKPT.parent,
-                    help="Folder holding the pinned universal checkpoint.")
-    ap.add_argument("--out", type=Path, help=f"Default: <run-root>/../{RELEASE_MANIFEST_NAME}")
+    ap.add_argument("--store", type=Path, default=MODEL_STORE)
+    ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    try:
-        release = publish_release(args.run_root.resolve(), args.weights_dir.resolve(), args.out)
-    except (FileNotFoundError, ValueError) as exc:
-        raise SystemExit(f"ERROR: {exc}") from None
-    print(json.dumps(release, indent=2))
+    for slot in SLOTS:
+        best = best_run_checkpoint(args.run_root.resolve(), slot)
+        if best is None:
+            print(f"{slot}: no evaluated checkpoint")
+            continue
+        try:
+            print(f"{slot}: {publish(*best, slot, args.store.resolve(), args.dry_run)}")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"ERROR: {exc}") from None
     return 0
 
 

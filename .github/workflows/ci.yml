@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Python Tests
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONPATH: python
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout submodules
+        run: |
+          git submodule update --init --depth 1 third_party/spirenet
+          git submodule update --init --depth 1 third_party/sts2-ai-core
+          git -C third_party/spirenet apply ../../patches/spirenet-seat-distil-local.patch
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies (pinned from uv.lock, CPU torch)
+        run: |
+          python - <<'PY'
+          import subprocess, sys, tomllib
+          from pathlib import Path
+
+          lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          pkgs = {p["name"]: p["version"] for p in lock["package"]}
+          pinned = [f"{k}=={pkgs[k]}" for k in ("pytest", "numpy")]
+          torch_ver = pkgs["torch"].split("+", 1)[0]
+          subprocess.run([sys.executable, "-m", "pip", "install", *pinned], check=True)
+          subprocess.run(
+              [sys.executable, "-m", "pip", "install", f"torch=={torch_ver}",
+               "--index-url", "https://download.pytorch.org/whl/cpu"],
+              check=True,
+          )
+          PY
+
+      - name: Run tests
+        working-directory: python
+        run: python -m pytest -q
