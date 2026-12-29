@@ -1,5 +1,5 @@
 diff --git a/py/spire/learner.py b/py/spire/learner.py
-index e1f46cc..aa47b17 100644
+index e1f46cc..b599f17 100644
 --- a/py/spire/learner.py
 +++ b/py/spire/learner.py
 @@ -58,7 +58,14 @@ from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys,
@@ -75,7 +75,7 @@ index e1f46cc..aa47b17 100644
          metrics["fast_path"] = blk is not None
          if blk is not None and self.stepper is not None:
 +            if self.stepper.graphs:
-+                self.stepper.reclaim_superseded_graphs(min_superseded=64, min_reserved_mb=6500.0)
++                self.stepper.reclaim_superseded_graphs(min_superseded=48, max_free_mb=3800.0, hard_superseded=96)
              metrics["stepper"] = self.stepper.stats()
          if self.replica is not None:
              metrics["dual"] = self.replica.row()
@@ -321,7 +321,7 @@ index 1eedb77..906316e 100644
              "kickstart",
              "beh_temp_mean", "entropy_beh_combat", "entropy_base_combat", "combat_policy_samples", "rules", "critic",
 diff --git a/py/spire/trainstep.py b/py/spire/trainstep.py
-index 8b2fce5..7c35471 100644
+index 8b2fce5..34516d3 100644
 --- a/py/spire/trainstep.py
 +++ b/py/spire/trainstep.py
 @@ -29,6 +29,7 @@ none after that. Padded samples have ``valid = 0`` and contribute nothing. The l
@@ -341,7 +341,7 @@ index 8b2fce5..7c35471 100644
          self._side: torch.cuda.Stream | None = None  # capture stream
          self.micro_steps = 0
          self.padded_samples = 0
-@@ -301,6 +304,43 @@ class MicroStepper:
+@@ -301,6 +304,52 @@ class MicroStepper:
              pool, graph = torch.cuda.graph_pool_handle(), torch.cuda.CUDAGraph()
              capture_graph(graph, lambda: pin.add_(0), pool=pool, stream=side)
          self._pin, self.pool, self._pin_graph = pin, pool, graph
@@ -353,20 +353,29 @@ index 8b2fce5..7c35471 100644
 +        live = sum(len(r.graphs) for r in self._res.values())
 +        return max(0, self._pool_captures - live)
 +
-+    def reclaim_superseded_graphs(self, *, min_superseded: int = 64, min_reserved_mb: float = 6500.0) -> int:
++    def reclaim_superseded_graphs(
++        self,
++        *,
++        min_superseded: int = 48,
++        max_free_mb: float = 3800.0,
++        hard_superseded: int = 96,
++    ) -> int:
 +        """Reset the CUDA graph pool between updates once superseded zombie graphs accumulate.
 +
-+        CUDA graph pools never release VRAM from dropped individual graphs; recreating the pool
-+        frees all superseded graph memory before it can cross the WDDM paging cliff.
++        CUDA graph pools never release VRAM from dropped individual graphs, and much of that VRAM
++        lives in driver/graph-pool allocations outside ``torch.cuda.memory_reserved()``. Gate on
++        physical device free VRAM (``torch.cuda.mem_get_info``) plus a hard superseded cap so the
++        pool is recycled before crossing the WDDM paging cliff.
 +        """
 +        if not self.graphs:
 +            return 0
 +        sup = self.superseded_graphs
 +        if sup < min_superseded:
 +            return 0
-+        if min_reserved_mb > 0.0 and self.device.type == "cuda":
-+            reserved_mb = torch.cuda.memory_reserved(self.device) / (1024.0 * 1024.0)
-+            if reserved_mb < min_reserved_mb:
++        if sup < hard_superseded and max_free_mb > 0.0 and self.device.type == "cuda":
++            free_bytes, _ = torch.cuda.mem_get_info(self.device)
++            free_mb = free_bytes / (1024.0 * 1024.0)
++            if free_mb > max_free_mb:
 +                return 0
 +        with CAPTURE_LOCK:
 +            if self.device.type == "cuda":
@@ -385,7 +394,7 @@ index 8b2fce5..7c35471 100644
  
      # ------------------------------------------------------------------ shapes / buffers
      def shape_for(self, nat: BatchShape, cap: int) -> BatchShape:
-@@ -680,6 +720,7 @@ class MicroStepper:
+@@ -680,6 +729,7 @@ class MicroStepper:
              raise RuntimeError("MicroStepper: a capture replaced gradient buffers (accumulation not in place)")
          r.graphs[self.tempered] = g
          self.captures += 1
@@ -393,7 +402,7 @@ index 8b2fce5..7c35471 100644
  
      def _capture_needs_cache(self) -> bool:
          # When both cards have ample headroom, releasing the allocator cache on
-@@ -692,8 +733,15 @@ class MicroStepper:
+@@ -692,8 +742,15 @@ class MicroStepper:
          return min(free, limit - reserved) < reserved
  
      def stats(self) -> dict[str, Any]:

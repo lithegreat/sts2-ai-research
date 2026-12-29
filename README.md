@@ -11,9 +11,10 @@ git -C third_party/spirenet apply ../../patches/spirenet-seat-distil-local.patch
 uv sync
 ```
 
-Training also needs local files that are not in git: a copy of the game (`runtime/game`, linked from
-`third_party/spirenet/host/game`), the built SpireHost (`third_party/spirenet/host/out`) and, for distillation
-and grafting, the SpireNet specialist weights (`.tools/spirenet-weights`).
+Training also needs local files that are not in git: the game assemblies (`third_party/spirenet/host/game`,
+`host/publicized`), the built SpireHost (`host/out`, `host/vocab/catalog.json`) and native modules
+(`py/spire/*.so` / `*.pyd`), the SpireNet specialist weights for grafting (`.tools/spirenet-weights`), and
+`runtime/game/data_sts2_windows_x86_64/steam_api64.dll` for the Steam presence text.
 
 ## Use
 
