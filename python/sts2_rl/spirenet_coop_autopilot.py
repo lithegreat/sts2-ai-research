@@ -662,9 +662,6 @@ def assess_hardware_efficiency(
     g_util = float(gpu.get("gpu_util", 0.0) or 0.0)
     m_util = float(gpu.get("mem_util", 100.0) if "mem_util" in gpu else 100.0)
     pwr = float(gpu.get("power_w", 999.0) if "power_w" in gpu else 999.0)
-    wddm_stall = v_tot > 0.0 and g_util >= 80.0 and m_util <= 15.0 and pwr <= 105.0
-    if wddm_stall:
-        reasons.append(f"wddm_pcie_stall(gpu={g_util:.0f}%,mem_bw={m_util:.0f}%,pwr={pwr:.0f}W)")
 
     gpu_us_vals = [
         float((r.get("stage_us") or {}).get("gpu", 0.0))
@@ -674,13 +671,13 @@ def assess_hardware_efficiency(
         and float((r.get("stage_us") or {}).get("gpu", 0.0)) > 0.0
     ]
     med_gpu_us = statistics.median(gpu_us_vals[-4:]) if len(gpu_us_vals) >= 4 else None
-    gpu_stage_slow = med_gpu_us is not None and med_gpu_us >= 2500.0
+    gpu_stage_slow = med_gpu_us is not None and med_gpu_us >= 4500.0
     if gpu_stage_slow:
-        reasons.append(f"actor_gpu_stage={med_gpu_us:.0f}us>=2500us")
+        reasons.append(f"actor_gpu_stage={med_gpu_us:.0f}us>=4500us")
 
-    if mem_avail_gb is not None and mem_avail_gb < 2.0:
-        reasons.append(f"mem_avail={mem_avail_gb:.2f}GB<2.0GB")
-    elif pswpout_kb_s is not None and pswpout_kb_s >= 256.0 and (mem_avail_gb is None or mem_avail_gb < 4.5):
+    if mem_avail_gb is not None and mem_avail_gb < 1.8:
+        reasons.append(f"mem_avail={mem_avail_gb:.2f}GB<1.8GB")
+    elif pswpout_kb_s is not None and pswpout_kb_s >= 4096.0 and (mem_avail_gb is None or mem_avail_gb < 3.0):
         reasons.append(f"swap_out={pswpout_kb_s:.0f}KB/s")
 
     upd_slow = (
@@ -691,6 +688,19 @@ def assess_hardware_efficiency(
     )
     if upd_slow:
         reasons.append(f"sec_per_upd={recent_upd_s:.1f}s>=1.8x({float(base_upd_s):.1f}s)")
+
+    # Low memory-bandwidth + low power at high SM utilization only indicates WDDM PCIe paging when
+    # paired with real VRAM pressure (>=78%) or observed slowdown; small bf16 micro-batches at low VRAM
+    # naturally draw ~85-105W with ~14% memory bandwidth.
+    wddm_stall = (
+        v_tot > 0.0
+        and g_util >= 80.0
+        and m_util <= 15.0
+        and pwr <= 105.0
+        and (vram_ratio >= 0.78 or upd_slow or gpu_stage_slow)
+    )
+    if wddm_stall:
+        reasons.append(f"wddm_pcie_stall(gpu={g_util:.0f}%,mem_bw={m_util:.0f}%,pwr={pwr:.0f}W)")
 
     # On WSL2 nvidia-smi memory.used includes Windows desktop apps; only treat whole-card VRAM as
     # degraded when near hard exhaustion (>=94%) or when paired with trainer/WDDM pressure signals.
@@ -728,6 +738,7 @@ def compute_curriculum_stage_and_sampling(
     best_eval_wr: float,
     party_mode: str = "mixed",
     solo_anchor_share: float = 0.0,
+    solo_anchor_roles: Sequence[str] | None = None,
     focus_2p: bool = False,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Select the live curriculum stage and sampling.json payload from recent episode outcomes."""
@@ -833,8 +844,13 @@ def compute_curriculum_stage_and_sampling(
         if solo_share > 0.0:
             # Weight solo anchor games by each role's inverse 2P win rate so weak roles (e.g. Fool)
             # receive more single-player teacher distillation without starving the rest.
+            anchor_roles = (
+                tuple(str(r).upper() for r in solo_anchor_roles if str(r).upper() in ALL_ROLES)
+                if solo_anchor_roles
+                else ALL_ROLES
+            ) or ALL_ROLES
             role_w: list[tuple[str, float]] = []
-            for role in ALL_ROLES:
+            for role in anchor_roles:
                 r_wins = [w for lu, hs in per_lu_wins_2p.items() if role in lu.split("+") for w in hs]
                 r_wr = (sum(r_wins) + 6.0 * wr_pool) / (len(r_wins) + 6.0)
                 role_w.append((role, min(2.40, max(0.40, (1.05 - r_wr) ** 1.6))))
@@ -879,7 +895,7 @@ def compute_curriculum_stage_and_sampling(
                 w = max(0.20, ((1.05 - wr_lu) ** 0.85) * (1.0 + 0.35 * floor_deficit))
                 raw_w.append((lu, w))
             mean_w = (sum(w for _, w in raw_w) / len(raw_w)) if raw_w else 1.0
-            lo_w, hi_w = 0.55 * mean_w, 1.85 * mean_w
+            lo_w, hi_w = 0.55 * mean_w, 2.20 * mean_w
             clamped_w = [(lu, min(hi_w, max(lo_w, w))) for lu, w in raw_w]
             tot = sum(w for _, w in clamped_w) or 1.0
             return [[lu, round(group_budget * (w / tot), 5)] for lu, w in clamped_w]
@@ -940,12 +956,17 @@ def compute_curriculum_stage_and_sampling(
             + _mine_group(ALL_21_RANDOM_4P, a10_4p_mine, b4)
         )
         if solo_share > 0.0:
+            anchor_roles_m = (
+                tuple(str(r).upper() for r in solo_anchor_roles if str(r).upper() in ALL_ROLES)
+                if solo_anchor_roles
+                else ALL_ROLES
+            ) or ALL_ROLES
             per_lu_wins_m: dict[str, list[int]] = {}
             for e in a10_2p_mine:
                 per_lu_wins_m.setdefault(str(e.get("lineup", "")), []).append(1 if e.get("result") == "win" else 0)
             wr_p = wr10_2p if n10_2p else 0.50
             role_w: list[tuple[str, float]] = []
-            for role in ALL_ROLES:
+            for role in anchor_roles_m:
                 r_wins = [w for lu, hs in per_lu_wins_m.items() if role in lu.split("+") for w in hs]
                 r_wr = (sum(r_wins) + 6.0 * wr_p) / (len(r_wins) + 6.0)
                 role_w.append((role, min(2.40, max(0.40, (1.05 - r_wr) ** 1.6))))
@@ -1139,16 +1160,28 @@ def run_blind_eval_4p_a10(
     jobs = _order_eval_jobs_lpt(jobs[lo:hi])
     n_run = len(jobs)
 
-    # Short-lived blind eval subprocesses pay 4-10 min of TorchInductor compile/deserialization overhead
-    # on multi-module networks when compile_model=True; CUDA graphs alone saturate inference immediately.
-    # Opt back in with STS2_EVAL_COMPILE=1 if benchmarking very large panels.
+    # Reuse warm TorchInductor cache by default on Linux CUDA (cuts graph count 4x via _full_flags_only
+    # and speeds up multi-module inference ~2.5x); fall back to eager+graphs when the cache is cold.
+    # Override explicitly via STS2_EVAL_COMPILE=0 or =1.
+    eval_compile_env = os.environ.get("STS2_EVAL_COMPILE", "auto").strip().lower()
+    cache_dir = Path(os.environ.get("TORCHINDUCTOR_CACHE_DIR", str(REPO_ROOT / "artifacts" / "torch_compile_cache")))
+    has_warm_cache = cache_dir.is_dir() and any(cache_dir.iterdir())
+    want_compile = (
+        eval_compile_env in ("1", "true", "yes")
+        or (eval_compile_env in ("", "auto") and has_warm_cache)
+    )
     compile_eval = (
-        os.environ.get("STS2_EVAL_COMPILE", "").strip().lower() in ("1", "true", "yes")
+        want_compile
         and specialists_dir is None
         and device_str.startswith("cuda")
         and workers > 8
         and sys.platform == "linux"
     )
+    if device_str.startswith("cuda") and torch.cuda.is_available():
+        try:
+            torch.cuda.set_per_process_memory_fraction(0.80, torch.device(device_str).index or 0)
+        except Exception:
+            pass
     eval_timeout_s = 600.0 if compile_eval else 120.0
     hsec = HostSection(
         real=True,
@@ -1177,12 +1210,13 @@ def run_blind_eval_4p_a10(
         specialists = load_seat_specialists(specialists_dir, tok, catalog, net.config)[0]
         policy = SeatSpecialistPolicy({c: n.to(device_str) for c, n in specialists.items()}, tok, version=version)
     else:
+        eval_max_graphs = (64 if compile_eval else 48) if workers > 8 else min(6, max(2, workers))
         policy = TorchPolicy(
             net,
             tok,
             mode="greedy",
             use_graphs=device_str.startswith("cuda"),
-            max_graphs=160 if workers > 8 else min(6, max(2, workers)),
+            max_graphs=eval_max_graphs,
             compile_model=compile_eval,
             version=version,
         )
@@ -1423,6 +1457,27 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
             log("Goal already achieved (see GOAL_ACHIEVED.json). Exiting.")
             return 0
 
+        pause_file = run_dir / "PAUSED"
+        if pause_file.exists():
+            train_pids = _spire_train_pids(args.run_name)
+            if train_pids:
+                log("PAUSED sentinel detected; gracefully stopping trainer to save latest.pt and release GPU/hosts...")
+                _terminate_run_processes(args.run_name)
+            if not state.get("paused"):
+                state["paused"] = True
+                state["paused_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                state["hw_degraded_streak"] = 0
+                _atomic_write_json(state_path, state)
+            if args.once:
+                return 0
+            time.sleep(min(5.0, float(args.poll_s)))
+            continue
+        if state.get("paused"):
+            state["paused"] = False
+            state.pop("paused_at", None)
+            _atomic_write_json(state_path, state)
+            log("PAUSED sentinel cleared; resuming training supervision...")
+
         # 1. Watchdog: ensure trainer & TB bridge are alive and making progress.
         train_pids = _spire_train_pids(args.run_name)
         metrics_path = run_dir / "metrics.jsonl"
@@ -1578,6 +1633,7 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
             if getattr(args, "solo_anchor_share", None) is not None
             else float(pol_live.get("solo_anchor_share", 0.0))
         )
+        eff_solo_roles = pol_live.get("solo_anchor_roles") or None
         eff_focus_2p = bool(pol_live.get("focus_2p", False))
         new_stage, sampling_payload, diag = compute_curriculum_stage_and_sampling(
             episodes,
@@ -1585,6 +1641,7 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
             best_eval_wr=float(state.get("best_eval_wr", 0.0)),
             party_mode=args.party_mode,
             solo_anchor_share=eff_solo_share,
+            solo_anchor_roles=eff_solo_roles,
             focus_2p=eff_focus_2p,
         )
         sampling_path = run_dir / "sampling.json"
@@ -1596,10 +1653,20 @@ def run_autopilot_loop(args: argparse.Namespace) -> int:
             and sampling_path.exists()
             and (time.time() - sampling_path.stat().st_mtime > 600)
         )
+        solo_mismatch = False
+        if sampling_path.exists():
+            try:
+                cur_samp = json.loads(sampling_path.read_text(encoding="utf-8"))
+                cur_solo = {str(lu) for lu, _ in (cur_samp.get("lineups") or []) if "+" not in str(lu)}
+                want_solo = {str(lu) for lu, _ in (sampling_payload.get("lineups") or []) if "+" not in str(lu)}
+                solo_mismatch = cur_solo != want_solo
+            except Exception:
+                solo_mismatch = True
         need_write_sampling = (
             new_stage != state["stage"]
             or not sampling_path.exists()
             or periodic_refresh_ok
+            or solo_mismatch
             or (state.get("sampling_initialized") is not True)
         )
         if need_write_sampling:

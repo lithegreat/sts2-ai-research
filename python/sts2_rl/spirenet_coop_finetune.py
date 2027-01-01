@@ -263,7 +263,7 @@ def build_coop_config(
             "betas": [0.9, 0.999],
             "adam_eps": 1e-05,
             "grad_clip": 1.0,
-            "target_kl": 0.02,
+            "target_kl": float(pol.get("target_kl", 0.02)),
             "kl_lr_target": pol.get("kl_lr_target", 0.0065),
             "ema_decay": pol.get("ema_decay", 0.985),
             "bf16": True,
@@ -318,6 +318,11 @@ def build_coop_config(
             **(
                 {"seat_distil_compile_teachers": True}
                 if bool(pol.get("seat_distil_compile_teachers", False))
+                else {}
+            ),
+            **(
+                {"seat_distil_roles": [str(r).upper() for r in pol["seat_distil_roles"]]}
+                if pol.get("seat_distil_roles")
                 else {}
             ),
             **(

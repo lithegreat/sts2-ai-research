@@ -16,9 +16,11 @@ import json
 import math
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,7 +56,22 @@ SOURCE_ZH: dict[str, str] = {
     "hard_seed": "败种重放",
 }
 
+KIND_ZH: dict[str, str] = {
+    "COMBAT": "战斗",
+    "CARD_SELECT": "手牌",
+    "CARD_REWARD": "选牌",
+    "SHOP": "商店",
+    "REST": "火堆",
+    "MAP": "路线",
+    "EVENT": "事件",
+    "REWARD": "奖励",
+    "TREASURE": "宝箱",
+    "CRYSTAL": "水晶",
+}
+
 _GPU_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
+_JSONL_TAIL_CACHE: dict[tuple[str, int], tuple[int, int, list[dict[str, Any]]]] = {}
+_JSONL_TAIL_CACHE_MAX = 16
 
 
 def _gpu_info() -> dict[str, Any]:
@@ -116,6 +133,11 @@ def _read_jsonl_tail(path: Path, max_bytes: int) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     try:
+        st = path.stat()
+        key = (str(path.resolve()), int(max_bytes))
+        cached = _JSONL_TAIL_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
@@ -135,6 +157,9 @@ def _read_jsonl_tail(path: Path, max_bytes: int) -> list[dict[str, Any]]:
                     out.append(obj)
             except Exception:
                 continue
+        if len(_JSONL_TAIL_CACHE) >= _JSONL_TAIL_CACHE_MAX:
+            _JSONL_TAIL_CACHE.pop(next(iter(_JSONL_TAIL_CACHE)))
+        _JSONL_TAIL_CACHE[key] = (st.st_mtime_ns, st.st_size, out)
         return out
     except Exception:
         return []
@@ -398,7 +423,10 @@ def _health_lights(
     *,
     phase: str,
     dec_s: float | None,
+    peak_dec_s: float | None = None,
+    gpu_busy_frac: float | None = None,
     kept_s: float | None,
+    epochs: int = 1,
     host_p99: float | None,
     approx_kl: float | None,
     kl_scale: float | None,
@@ -408,6 +436,7 @@ def _health_lights(
     mem_avail_gb: float | None,
     staleness: float | None,
     gpu: dict[str, Any] | None = None,
+    cuda_reserved_mb: float | None = None,
     distil: dict[str, Any] | None = None,
     lr: float | None = None,
     warmup_updates: int = 0,
@@ -432,28 +461,40 @@ def _health_lights(
         pwr = gpu.get("power_w")
         mem_bw = gpu.get("mem_util_pct")
         wddm_stall = (
-            gpu.get("util_pct", 0) >= 80
+            ratio >= 0.78
+            and gpu.get("util_pct", 0) >= 80
             and isinstance(mem_bw, (int, float)) and mem_bw <= 15
             and isinstance(pwr, (int, float)) and pwr <= 105.0
         )
-        lvl = "bad" if (ratio >= 0.88 or wddm_stall) else ("warn" if ratio >= 0.82 else "ok")
+        lvl = "bad" if (ratio >= 0.92 or wddm_stall) else ("warn" if ratio >= 0.84 else "ok")
         pwr_txt = f" · {pwr:.0f}W" if isinstance(pwr, (int, float)) else ""
         bw_txt = f" · 带宽 {mem_bw}%" if isinstance(mem_bw, (int, float)) else ""
-        extra_hint = "⚠ 检测到 WDDM 显存换页悬崖！" if wddm_stall else f"{gpu.get('name', 'GPU')} · 温度 {gpu.get('temp_c', '--')}°C{bw_txt}"
+        res_txt = f" · 训练器保留 {cuda_reserved_mb / 1024.0:.1f}GB" if isinstance(cuda_reserved_mb, (int, float)) else ""
+        extra_hint = "⚠ 检测到 WDDM 显存换页悬崖！" if wddm_stall else f"{gpu.get('name', 'GPU')} · 温度 {gpu.get('temp_c', '--')}°C{bw_txt}{res_txt}"
         add("GPU 显存 / 功耗", f"{used_gb:.1f}/{tot_gb:.1f}GB · {gpu['util_pct']}%{pwr_txt}", lvl, extra_hint)
     if stepper and isinstance(stepper.get("captures"), (int, float)):
         active_g = int(stepper.get("graph_shapes", 0) or 0)
         caps = int(stepper.get("captures", 0) or 0)
         sup = int(stepper.get("superseded_graphs", max(0, caps - active_g)) or 0)
         recl = int(stepper.get("pool_reclaims", 0) or 0)
-        lvl = "bad" if sup >= 120 else ("warn" if sup >= 64 else "ok")
-        add("CUDA 图池", f"活跃 {active_g} · 废弃 {sup}", lvl, f"累计捕获 {caps} · 已自动回收 {recl} 次")
+        lvl = "bad" if sup >= 48 else ("warn" if sup >= 24 else "ok")
+        add("CUDA 图池", f"活跃 {active_g} · 废弃 {sup}", lvl, f"累计捕获 {caps} · 已自动回收 {recl} 次（≥24 触发回收检查，≥48 强制回收）")
     if dec_s is not None:
-        lvl = "ok" if dec_s >= 900 else ("warn" if dec_s >= 550 else "bad")
-        add("采样吞吐", f"{dec_s:,.0f} 步/秒", lvl, "绿色 ≥900 步/秒")
+        # In multi-epoch training, GPU training takes 65-80% of wall time so mean Actor dps is lower while
+        # GPU remains well-fed. Judge green when either raw dps >= 900 or GPU is >=65% busy with healthy peak.
+        fed_well = (
+            gpu_busy_frac is not None
+            and gpu_busy_frac >= 0.65
+            and (peak_dec_s is None or peak_dec_s >= 850)
+        )
+        lvl = "ok" if (dec_s >= 900 or fed_well) else ("warn" if dec_s >= 450 else "bad")
+        pk_txt = f" (峰值 {peak_dec_s:,.0f})" if (peak_dec_s is not None and peak_dec_s > dec_s * 1.15) else ""
+        busy_txt = f" · GPU 忙碌 {gpu_busy_frac * 100:.0f}%" if gpu_busy_frac is not None else ""
+        add("采样吞吐", f"{dec_s:,.0f} 步/秒", lvl, f"均速 {dec_s:,.0f}{pk_txt}{busy_txt}")
     if kept_s is not None:
         lvl = "ok" if kept_s >= 600 else ("warn" if kept_s >= 400 else "bad")
-        add("有效反传", f"{kept_s:,.0f} 样本/秒", lvl, "实际参与梯度反传的样本速率")
+        ep_txt = f"（已计入 {epochs} epochs）" if epochs > 1 else ""
+        add("有效反传", f"{kept_s:,.0f} 样本/秒", lvl, f"实际参与梯度反传的样本速率{ep_txt}")
     if lr is not None:
         if warmup_updates > 0 and latest_updates < warmup_updates:
             add("学习率 (热身)", f"{lr:.2e} ({latest_updates}/{warmup_updates})", "warn",
@@ -473,11 +514,13 @@ def _health_lights(
     if distil and distil.get("enabled"):
         d_kl = distil.get("kl")
         d_ag = distil.get("agree")
+        d_roles = distil.get("roles_zh") or []
+        d_title = f"定向蒸馏 ({'/'.join(d_roles)})" if (d_roles and len(d_roles) < len(ALL_ROLES)) else "单人教师蒸馏"
         if d_kl is not None:
             lvl = "ok" if (d_kl <= 0.35 and (distil.get("lr_scale") or 1.0) >= 0.5) else ("warn" if d_kl <= 0.65 else "bad")
             ag_txt = f" · 一致 {d_ag * 100:.0f}%" if d_ag is not None else ""
-            add("单人教师蒸馏", f"KL {d_kl:.3f}{ag_txt}", lvl,
-                f"solo_only={distil.get('solo_only')} · v_mse={distil.get('v_mse', '--')} · lr_scale={distil.get('lr_scale', '--')}")
+            add(d_title, f"KL {d_kl:.3f}{ag_txt}", lvl,
+                f"solo_only={distil.get('solo_only')} · step_kl={distil.get('step_kl', '--')} · lr_scale={distil.get('lr_scale', '--')}")
     if staleness is not None:
         lvl = "ok" if staleness <= 3.5 else ("warn" if staleness <= 5.0 else "bad")
         add("策略陈旧度", f"{staleness:.2f} 步", lvl, "采样策略落后学习器的平均更新数")
@@ -541,11 +584,22 @@ def build_dashboard_snapshot(
     last_start_t = float(starts[-1]["t"]) if starts else 0.0
     last_learner_t = float(learners[-1]["t"]) if learners else 0.0
 
-    # Determine phase
+    # Determine phase & pause/resume control state
+    pause_file = run_dir / "PAUSED"
+    is_paused = pause_file.is_file()
     if goal:
         phase, phase_zh, phase_detail = "achieved", "已达标", "已通过盲测与新种子确认评估"
     elif proc["eval_pids"]:
-        phase, phase_zh, phase_detail = "evaluating", "盲测评估中", "独立子进程正在跑固定面板贪心盲测"
+        extra_p = "（已预约盲测结束后保持暂停）" if is_paused else ""
+        phase, phase_zh, phase_detail = "evaluating", "盲测评估中", f"独立子进程正在跑固定面板贪心盲测{extra_p}"
+    elif is_paused:
+        if proc["trainer_pids"]:
+            phase, phase_zh, phase_detail = "pausing", "正在保存并暂停", f"已发送 SIGINT 至 PID {proc['trainer_pids'][0]}，正在落盘 latest.pt 并释放 GPU/宿主"
+        else:
+            p_meta = _read_json(pause_file)
+            p_ts = p_meta.get("paused_at") or state.get("paused_at") or ""
+            p_note = f"于 {p_ts} 暂停 · " if p_ts else ""
+            phase, phase_zh, phase_detail = "paused", "已暂停训练", f"{p_note}权重已安全保存，GPU 与宿主已释放，点击「恢复训练」可无损续训"
     elif proc["trainer_pids"]:
         if last_start_t > last_learner_t and (t_now - last_start_t) >= 5.0:
             mins = (t_now - last_start_t) / 60.0
@@ -560,7 +614,7 @@ def build_dashboard_snapshot(
     elif proc["autopilot_pids"]:
         phase, phase_zh, phase_detail = "autopilot_idle", "监督器待命 / 重启中", "Autopilot 正在检查并拉起训练器"
     else:
-        phase, phase_zh, phase_detail = "stopped", "未运行", "历史运行存档（可查看全部分析数据）"
+        phase, phase_zh, phase_detail = "stopped", "未运行", "历史运行存档（点击「恢复训练」可从 latest.pt 续训）"
 
     # Active model info
     m_cfg = cfg.get("model") or {}
@@ -759,19 +813,48 @@ def build_dashboard_snapshot(
     med_kl_scale = _med_field(recent_l, "kl_lr_scale_mean")
     med_ev = _med_field(recent_l, "explained_variance")
     med_stale = _med_field(recent_l, "staleness_mean")
+    ppo_cfg = cfg.get("ppo") or {}
+    cfg_epochs = max(1, int(ppo_cfg.get("epochs", 1) or 1))
     kept_s = None
     if med_update_s and recent_l:
-        kept_vals = [float(r.get("kept", r.get("samples", 0))) for r in recent_l]
+        kept_vals = [
+            float(r.get("kept", r.get("samples", 0))) * float(r.get("epochs_done", cfg_epochs) or cfg_epochs)
+            for r in recent_l
+        ]
         kept_s = round(statistics.median(kept_vals) / med_update_s, 1)
+    gpu_busy_frac = (
+        round(med_time_train / (med_time_train + med_wait_s), 3)
+        if (med_time_train is not None and med_wait_s is not None and (med_time_train + med_wait_s) > 0)
+        else None
+    )
     rloo_rate = None
     if recent_l and rloo_enabled:
         rloo_rate = round(sum(1 for r in recent_l if float(r.get("rloo_groups", 0) or 0) > 0) / len(recent_l), 3)
 
-    recent_t = trains[-20:]
-    med_dec_s = _med_field(recent_t, "decisions_per_s")
-    med_host_p99 = _med_field(recent_t, "host_latency_ms_p99")
-    med_actor_p50 = _med_field(recent_t, "actor_latency_ms_p50")
-    combat_nonargmax = _med_field(recent_t, "combat_nonargmax")
+    recent_t = [r for r in trains[-30:] if float(r.get("decisions_per_s") or 0) > 0]
+    dps_vals = [float(r["decisions_per_s"]) for r in recent_t]
+    med_dec_s = statistics.mean(dps_vals) if dps_vals else _med_field(trains[-20:], "decisions_per_s")
+    peak_dec_s = (
+        sorted(dps_vals)[int(len(dps_vals) * 0.9)]
+        if len(dps_vals) >= 4
+        else (max(dps_vals) if dps_vals else None)
+    )
+    med_host_p99 = _med_field(recent_t or trains[-20:], "host_latency_ms_p99")
+    med_actor_p50 = _med_field(recent_t or trains[-20:], "actor_latency_ms_p50")
+    combat_nonargmax = _med_field(recent_t or trains[-20:], "combat_nonargmax")
+
+    # Per-screen Critic explained variance breakdown (latest learner update)
+    ev_by_kind_list: list[dict[str, Any]] = []
+    if learners and isinstance(learners[-1].get("explained_variance_by_kind"), dict):
+        raw_evk = learners[-1]["explained_variance_by_kind"]
+        for k_name in ("COMBAT", "CARD_SELECT", "CARD_REWARD", "SHOP", "REST", "MAP", "EVENT", "REWARD"):
+            val = raw_evk.get(k_name)
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                ev_by_kind_list.append({
+                    "kind": k_name,
+                    "zh": KIND_ZH.get(k_name, k_name),
+                    "ev": round(float(val), 3),
+                })
 
     # Next eval ETA
     last_eval_u = int(state.get("last_eval_updates", 0))
@@ -780,14 +863,15 @@ def build_dashboard_snapshot(
     rem_u = max(0, next_eval_u - latest_updates)
     eta_s = (rem_u * med_update_s) if (med_update_s and phase == "training") else None
 
-    # LR / warmup, solo-only 6-teacher distillation, random-ban, and 3P/4P non-regression guardrails
-    ppo_cfg = cfg.get("ppo") or {}
+    # LR / warmup, single/multi-teacher solo distillation, random-ban, and 3P/4P non-regression guardrails
     latest_lr = float(learners[-1]["lr"]) if (learners and isinstance(learners[-1].get("lr"), (int, float))) else (
         float(ppo_cfg["lr"]) if isinstance(ppo_cfg.get("lr"), (int, float)) else None
     )
     base_lr = float(ppo_cfg["lr"]) if isinstance(ppo_cfg.get("lr"), (int, float)) else latest_lr
     warmup_updates = int(ppo_cfg.get("warmup_updates", 0) or 0)
 
+    distil_roles_raw = ppo_cfg.get("seat_distil_roles") or []
+    distil_roles = [str(r).upper() for r in distil_roles_raw if str(r).upper() in ALL_ROLES]
     distil_rows = [
         (int(r.get("updates", 0)), r["seat_distil"])
         for r in learners
@@ -797,6 +881,8 @@ def build_dashboard_snapshot(
     distil_info: dict[str, Any] = {
         "enabled": distil_enabled,
         "solo_only": bool(ppo_cfg.get("seat_distil_solo_only", False)),
+        "roles": distil_roles,
+        "roles_zh": [ROLE_ZH.get(r, r) for r in distil_roles],
         "coef": float(ppo_cfg.get("seat_distil_coef", 0.0) or 0.0),
         "v_coef": float(ppo_cfg.get("seat_distil_v_coef", 0.0) or 0.0),
         "every": int(ppo_cfg.get("seat_distil_every", 0) or 0),
@@ -806,12 +892,13 @@ def build_dashboard_snapshot(
     }
     if distil_rows:
         last_u, last_sd = distil_rows[-1]
-        # Aggregate per-character KL over last 8 distillation steps so every role appears smoothly
+        # Aggregate per-character KL over last 8 distillation steps so active roles appear smoothly
         char_kls: dict[str, list[float]] = collections.defaultdict(list)
         for _, sd in distil_rows[-8:]:
             for ch, val in (sd.get("kl_by_character") or {}).items():
                 if isinstance(val, (int, float)) and math.isfinite(float(val)):
                     char_kls[str(ch)].append(float(val))
+        shown_roles = distil_roles if distil_roles else list(ALL_ROLES)
         distil_info.update(
             {
                 "last_update": last_u,
@@ -830,7 +917,7 @@ def build_dashboard_snapshot(
                         "short_zh": ROLE_SHORT_ZH.get(role, role),
                         "kl": round(statistics.mean(char_kls[role]), 4) if char_kls.get(role) else None,
                     }
-                    for role in ALL_ROLES
+                    for role in shown_roles
                 ],
                 "series": [
                     {
@@ -882,13 +969,17 @@ def build_dashboard_snapshot(
             "by_party": ue.get("by_party") or {},
         }
 
-    # Best blind eval & full eval history
+    # Best blind eval & full eval history (rank by 2P WR when --target-2p-win-rate is active and 3P/4P stay safe)
+    target_2p_wr = proc["target_2p_win_rate"]
     eval_history: list[dict[str, Any]] = []
     best_eval: dict[str, Any] | None = None
-    best_lo = -1.0
+    best_rank: tuple[float, float, float] = (-1.0, -1.0, -1.0)
+    min_3p_g = float(guardrails.get("min_3p_wr", 0.0) or 0.0)
+    min_4p_g = float(guardrails.get("min_4p_wr", 0.0) or 0.0)
     for r in eval_rows:
         w, n = int(r.get("wins", 0)), int(r.get("games", 0))
         lo, hi = wilson_ci(w, n)
+        bp_e = r.get("by_party") or {}
         item = {
             "t": r.get("t"),
             "updates": int(r.get("updates", r.get("version", 0))),
@@ -898,12 +989,20 @@ def build_dashboard_snapshot(
             "ci95": [round(lo, 4), round(hi, 4)],
             "mean_floor": round(float(r.get("mean_floor", 0.0)), 2),
             "elapsed_s": r.get("elapsed_s"),
-            "by_party": r.get("by_party") or {},
+            "by_party": bp_e,
             "early_stopped": bool(r.get("early_stopped", False)),
         }
         eval_history.append(item)
-        if lo > best_lo:
-            best_lo = lo
+        if target_2p_wr is not None and isinstance(bp_e.get("2p"), dict) and int(bp_e["2p"].get("games", 0)) > 0:
+            p3_ok = not (min_3p_g > 0 and isinstance(bp_e.get("3p"), dict) and int(bp_e["3p"].get("games", 0)) > 0 and float(bp_e["3p"].get("win_rate", 0.0)) < min_3p_g)
+            p4_ok = not (min_4p_g > 0 and isinstance(bp_e.get("4p"), dict) and int(bp_e["4p"].get("games", 0)) > 0 and float(bp_e["4p"].get("win_rate", 0.0)) < min_4p_g)
+            p2 = bp_e["2p"]
+            p2_lo, _ = wilson_ci(int(p2.get("wins", 0)), int(p2.get("games", 0)))
+            rank = (1.0 if (p3_ok and p4_ok) else 0.0, float(p2.get("win_rate", 0.0)), p2_lo)
+        else:
+            rank = (1.0, lo, float(item["win_rate"]))
+        if rank > best_rank:
+            best_rank = rank
             best_eval = item
 
     # Rolling training win-rate / floor series (bucketed into <= 40 smooth points)
@@ -1023,7 +1122,6 @@ def build_dashboard_snapshot(
                         pass
         except Exception:
             pass
-    target_2p_wr = proc["target_2p_win_rate"]
     target_wr = proc["target_win_rate"]
     if target_2p_wr is not None:
         target_wr = target_2p_wr
@@ -1042,6 +1140,15 @@ def build_dashboard_snapshot(
         "party_filter": party_filter,
         "available_parties": sorted(by_party.keys()),
         "phase": {"code": phase, "zh": phase_zh, "detail": phase_detail},
+        "control": {
+            "paused": is_paused,
+            "pausing": bool(is_paused and proc["trainer_pids"]),
+            "can_pause": bool((not goal) and (not is_paused) and (proc["trainer_pids"] or proc["autopilot_pids"] or proc["eval_pids"])),
+            "can_resume": bool((not goal) and (is_paused or (not proc["trainer_pids"] and not proc["autopilot_pids"] and not proc["eval_pids"]))),
+            "has_autopilot": bool(proc["autopilot_pids"]),
+            "has_trainer": bool(proc["trainer_pids"]),
+            "has_eval": bool(proc["eval_pids"]),
+        },
         "target_win_rate": target_wr,
         "target_2p_win_rate": target_2p_wr,
         "target_metric": "2p" if target_2p_wr is not None else "overall",
@@ -1056,6 +1163,7 @@ def build_dashboard_snapshot(
             "profile": state.get("profile", ""),
             "last_eval_updates": last_eval_u,
             "next_eval_updates": next_eval_u,
+            "eval_every_updates": eval_every,
             "remaining_updates": rem_u,
             "eta_eval_s": round(eta_s, 0) if eta_s is not None else None,
             "eval_panel": state.get("eval_panel"),
@@ -1064,6 +1172,8 @@ def build_dashboard_snapshot(
             "envs": (cfg.get("hosts") or {}).get("envs_per_actor"),
             "transport": (cfg.get("hosts") or {}).get("transport"),
             "acting_weights": (cfg.get("learner") or {}).get("acting_weights"),
+            "epochs": cfg_epochs,
+            "micro_tokens": (cfg.get("learner") or {}).get("micro_tokens"),
             "lr": latest_lr,
             "base_lr": base_lr,
             "warmup_updates": warmup_updates,
@@ -1083,7 +1193,10 @@ def build_dashboard_snapshot(
         "config_drift": config_drift,
         "telemetry": {
             "decisions_per_s": round(med_dec_s, 1) if med_dec_s is not None else None,
+            "peak_decisions_per_s": round(peak_dec_s, 1) if peak_dec_s is not None else None,
+            "gpu_busy_frac": gpu_busy_frac,
             "kept_samples_per_s": kept_s,
+            "epochs": cfg_epochs,
             "update_s": round(med_update_s, 2) if med_update_s is not None else None,
             "time_train": round(med_time_train, 2) if med_time_train is not None else None,
             "wait_s": round(med_wait_s, 2) if med_wait_s is not None else None,
@@ -1092,6 +1205,7 @@ def build_dashboard_snapshot(
             "approx_kl": round(med_kl, 4) if med_kl is not None else None,
             "kl_lr_scale": round(med_kl_scale, 3) if med_kl_scale is not None else None,
             "explained_variance": round(med_ev, 3) if med_ev is not None else None,
+            "ev_by_kind": ev_by_kind_list,
             "staleness": round(med_stale, 2) if med_stale is not None else None,
             "combat_nonargmax": round(combat_nonargmax, 3) if combat_nonargmax is not None else None,
             "rloo_hit_rate": rloo_rate,
@@ -1105,7 +1219,10 @@ def build_dashboard_snapshot(
         "health": _health_lights(
             phase=phase,
             dec_s=med_dec_s,
+            peak_dec_s=peak_dec_s,
+            gpu_busy_frac=gpu_busy_frac,
             kept_s=kept_s,
+            epochs=cfg_epochs,
             host_p99=med_host_p99,
             approx_kl=med_kl,
             kl_scale=med_kl_scale,
@@ -1115,6 +1232,7 @@ def build_dashboard_snapshot(
             mem_avail_gb=mem.get("MemAvailable"),
             staleness=med_stale,
             gpu=gpu,
+            cuda_reserved_mb=latest_cuda_reserved,
             distil=distil_info,
             lr=latest_lr,
             warmup_updates=warmup_updates,
@@ -1146,73 +1264,104 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <title>SpireNet Co-op 实时训练作战大屏</title>
 <style>
   :root {
-    --bg: #0b1020; --panel: #121a2e; --panel2: #17223b; --border: #243356;
-    --text: #e6edf7; --muted: #8fa2c9; --accent: #56b4ff;
+    --bg: #080d1a; --panel: #10182b; --panel2: #16213a; --border: #223254;
+    --text: #e8eef8; --muted: #8ea3c9; --accent: #56b4ff; --cyan: #38bdf8;
     --ok: #34d399; --warn: #fbbf24; --bad: #f87171; --purple: #a78bfa;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-         background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; }
-  header { position: sticky; top: 0; z-index: 10; background: rgba(11,16,32,.95); backdrop-filter: blur(8px);
+         background: radial-gradient(circle at top right, #111c36 0%, var(--bg) 52%); color: var(--text);
+         font-size: 13px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+  header { position: sticky; top: 0; z-index: 20; background: rgba(8,13,26,.92); backdrop-filter: blur(10px);
            border-bottom: 1px solid var(--border); padding: 10px 18px; display: flex; flex-wrap: wrap;
            gap: 10px; align-items: center; justify-content: space-between; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
-  .badge { padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
-  .badge.training { background: rgba(52,211,153,.16); color: var(--ok); border: 1px solid rgba(52,211,153,.4); }
-  .badge.compiling, .badge.warming { background: rgba(251,191,36,.16); color: var(--warn); border: 1px solid rgba(251,191,36,.4); }
-  .badge.evaluating { background: rgba(86,180,255,.16); color: var(--accent); border: 1px solid rgba(86,180,255,.4); }
+  .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+  .badge.training { background: rgba(52,211,153,.15); color: var(--ok); border: 1px solid rgba(52,211,153,.42); }
+  .badge.compiling, .badge.warming, .badge.pausing { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid rgba(251,191,36,.42); }
+  .badge.paused { background: rgba(167,139,250,.18); color: var(--purple); border: 1px solid rgba(167,139,250,.45); }
+  .badge.evaluating { background: rgba(86,180,255,.16); color: var(--accent); border: 1px solid rgba(86,180,255,.45); }
   .badge.achieved { background: rgba(167,139,250,.22); color: var(--purple); border: 1px solid rgba(167,139,250,.5); }
-  .badge.stopped, .badge.autopilot_idle { background: rgba(143,162,201,.14); color: var(--muted); border: 1px solid var(--border); }
+  .badge.stopped, .badge.autopilot_idle { background: rgba(142,163,201,.14); color: var(--muted); border: 1px solid var(--border); }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+  .badge.training .dot, .badge.evaluating .dot, .badge.pausing .dot { animation: pulse 2s infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.85); } }
   .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   select, button { background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-                   border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+                   border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; transition: border-color .15s, background .15s; }
   button:hover, select:hover { border-color: var(--accent); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
   button.active { background: rgba(86,180,255,.22); border-color: var(--accent); color: #fff; }
-  main { max-width: 1520px; margin: 0 auto; padding: 14px 18px 40px; display: flex; flex-direction: column; gap: 14px; }
+  button.btn-danger { background: rgba(248,113,113,.16); border-color: rgba(248,113,113,.55); color: #fecaca; font-weight: 600; }
+  button.btn-danger:hover:not(:disabled) { background: rgba(248,113,113,.28); border-color: var(--bad); color: #fff; }
+  button.btn-resume { background: rgba(52,211,153,.18); border-color: rgba(52,211,153,.55); color: #a7f3d0; font-weight: 600; }
+  button.btn-resume:hover:not(:disabled) { background: rgba(52,211,153,.30); border-color: var(--ok); color: #fff; }
+  button.btn-warn { background: rgba(251,191,36,.16); border-color: rgba(251,191,36,.5); color: #fde68a; font-weight: 600; }
+  .info-banner { display: none; padding: 7px 14px; background: rgba(86,180,255,.13); border-bottom: 1px solid rgba(86,180,255,.38); color: #bae6fd; font-size: 12px; text-align: center; }
+  .seg-tabs { display: inline-flex; gap: 3px; background: #0b1224; border: 1px solid var(--border); border-radius: 7px; padding: 2px; }
+  .seg-tabs button { border: none; background: transparent; padding: 3px 8px; font-size: 11px; color: var(--muted); border-radius: 5px; }
+  .seg-tabs button.active { background: rgba(86,180,255,.22); color: #fff; }
+  main { max-width: 1560px; margin: 0 auto; padding: 14px 18px 44px; display: flex; flex-direction: column; gap: 14px; }
   .grid { display: grid; gap: 14px; }
   .g-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .g-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .g-3 { grid-template-columns: 1.35fr 1fr; }
-  @media (max-width: 1120px) { .g-4 { grid-template-columns: repeat(2, 1fr); } .g-2, .g-3 { grid-template-columns: 1fr; } }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; }
-  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
-  .kpi-val { font-size: 26px; font-weight: 800; letter-spacing: -0.5px; }
-  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
-  .progress-wrap { position: relative; height: 22px; background: #0c1326; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  @media (max-width: 1160px) { .g-4 { grid-template-columns: repeat(2, 1fr); } .g-2, .g-3 { grid-template-columns: 1fr; } }
+  .card { background: linear-gradient(180deg, rgba(22,33,58,.62) 0%, var(--panel) 100%);
+          border: 1px solid var(--border); border-radius: 11px; padding: 13px 15px;
+          box-shadow: 0 4px 18px rgba(0,0,0,.22); }
+  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--muted); font-weight: 600; display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }
+  .kpi-val { font-size: 27px; font-weight: 800; letter-spacing: -0.6px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .kpi-delta { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: rgba(86,180,255,.14); color: var(--accent); }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .progress-outer { margin-top: 16px; position: relative; }
+  .progress-wrap { position: relative; height: 18px; background: #0a1020; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
   .progress-bar { height: 100%; background: linear-gradient(90deg, #3b82f6, #34d399); transition: width .4s ease; }
-  .progress-mark { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--warn); }
-  .progress-mark span { position: absolute; top: -18px; transform: translateX(-50%); font-size: 10px; color: var(--warn); white-space: nowrap; }
+  .progress-mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--warn); pointer-events: none; z-index: 2; }
+  .progress-mark span { position: absolute; top: -16px; transform: translateX(-50%); font-size: 10px; color: var(--warn); white-space: nowrap; font-weight: 600; }
+  .mini-prog { height: 6px; background: #0a1020; border: 1px solid rgba(255,255,255,.06); border-radius: 999px; overflow: hidden; margin-top: 7px; }
+  .mini-prog > div { height: 100%; background: linear-gradient(90deg, #56b4ff, #a78bfa); transition: width .4s ease; }
   .health-strip { display: flex; flex-wrap: wrap; gap: 8px; }
   .pill { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; display: flex; align-items: center; gap: 8px; }
   .pill .d { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
   .pill.ok .d { background: var(--ok); box-shadow: 0 0 7px var(--ok); }
   .pill.warn .d { background: var(--warn); box-shadow: 0 0 7px var(--warn); }
   .pill.bad .d { background: var(--bad); box-shadow: 0 0 7px var(--bad); }
+  .pill.warn { border-color: rgba(251,191,36,.35); }
+  .pill.bad { border-color: rgba(248,113,113,.45); }
   .pill .t { font-size: 11px; color: var(--muted); }
   .pill .v { font-weight: 700; font-size: 13px; }
   .party-cards { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
   .pcard { flex: 1; min-width: 145px; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; cursor: pointer; transition: border-color .15s, background .15s; }
   .pcard:hover { border-color: var(--accent); }
-  .pcard.active { border-color: var(--accent); background: rgba(86,180,255,.12); }
+  .pcard.active { border-color: var(--accent); background: rgba(86,180,255,.13); }
   .pcard .pt { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; gap: 6px; }
   .pcard .pv { font-size: 18px; font-weight: 700; margin-top: 2px; }
   .pcard .ps { font-size: 11px; color: var(--muted); margin-top: 3px; }
-  .split-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: #0c1326; margin-top: 6px; border: 1px solid rgba(255,255,255,.06); }
+  .split-bar { display: flex; height: 9px; border-radius: 999px; overflow: hidden; background: #0a1020; margin-top: 7px; border: 1px solid rgba(255,255,255,.06); }
   .mini-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
   .mini-stat { background: var(--panel2); border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; }
   .mini-stat .mt { font-size: 11px; color: var(--muted); }
   .mini-stat .mv { font-size: 16px; font-weight: 700; margin-top: 2px; }
+  .ev-chips { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(34,50,84,.7); }
+  @media (max-width: 720px) { .ev-chips { grid-template-columns: repeat(2, 1fr); } }
+  .ev-chip { background: rgba(11,18,36,.75); border: 1px solid rgba(34,50,84,.85); border-radius: 6px; padding: 5px 8px; }
+  .ev-chip .et { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .ev-chip .eb { height: 4px; background: #0a1020; border-radius: 99px; overflow: hidden; margin-top: 4px; }
+  .ev-chip .eb > div { height: 100%; border-radius: 99px; }
   .hm { width: 100%; border-collapse: separate; border-spacing: 4px; table-layout: fixed; }
   .hm th { font-size: 12px; color: var(--muted); font-weight: 600; padding: 4px 2px; text-align: center; }
+  .hm th.fool-h { color: var(--warn); }
   .hm td { border-radius: 6px; text-align: center; padding: 7px 3px; font-weight: 700; font-size: 12px; border: 1px solid rgba(255,255,255,.06); }
-  .hm td .s { display: block; font-size: 10px; font-weight: 400; opacity: .82; margin-top: 1px; }
-  .bar-row { display: grid; grid-template-columns: 130px 1fr 78px; gap: 8px; align-items: center; margin-bottom: 7px; font-size: 12px; }
-  .bar-track { height: 16px; background: #0c1326; border-radius: 5px; overflow: hidden; border: 1px solid rgba(255,255,255,.05); }
+  .hm td.fool-cell { border-color: rgba(251,191,36,.32); }
+  .hm td .s { display: block; font-size: 10px; font-weight: 400; opacity: .85; margin-top: 1px; }
+  .bar-row { display: grid; grid-template-columns: 130px 1fr 84px; gap: 8px; align-items: center; margin-bottom: 7px; font-size: 12px; }
+  .bar-track { height: 16px; background: #0a1020; border-radius: 5px; overflow: hidden; border: 1px solid rgba(255,255,255,.05); }
   .bar-fill { height: 100%; border-radius: 4px; transition: width .3s; }
   .tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
-  .tbl th, .tbl td { padding: 5px 6px; border-bottom: 1px solid rgba(36,51,86,.6); text-align: left; }
+  .tbl th, .tbl td { padding: 5px 6px; border-bottom: 1px solid rgba(34,50,84,.6); text-align: left; }
   .tbl th { color: var(--muted); font-weight: 600; font-size: 11px; }
+  .tbl tr.hl-best { background: rgba(52,211,153,.09); }
   .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; }
   .tag.win { background: rgba(52,211,153,.18); color: var(--ok); }
   .tag.loss { background: rgba(248,113,113,.16); color: var(--bad); }
@@ -1220,11 +1369,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .tag.p2 { background: rgba(86,180,255,.16); color: var(--accent); }
   .tag.p3 { background: rgba(167,139,250,.18); color: var(--purple); }
   .tag.p4 { background: rgba(52,211,153,.18); color: var(--ok); }
-  .tag.src { background: rgba(143,162,201,.15); color: var(--muted); }
+  .tag.src { background: rgba(142,163,201,.15); color: var(--muted); }
   .tag.a8 { background: rgba(251,191,36,.2); color: var(--warn); }
   svg { width: 100%; display: block; }
   .muted { color: var(--muted); }
   .scroll { max-height: 360px; overflow-y: auto; }
+  .err-banner { display: none; padding: 7px 14px; background: rgba(248,113,113,.14); border-bottom: 1px solid rgba(248,113,113,.4); color: var(--bad); font-size: 12px; text-align: center; }
 </style>
 </head>
 <body>
@@ -1251,29 +1401,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <option value="1200" selected>近 1200 局</option>
       <option value="3000">近 3000 局</option>
     </select>
+    <button id="trainCtrlBtn" class="btn-danger" style="display:none" title="优雅保存 latest.pt 并暂停/恢复训练进程">⏹ 暂停训练</button>
     <button id="refreshBtn" title="立即重新拉取运行列表与最新日志">↻ 刷新</button>
-    <button id="pauseBtn">⏸ 暂停</button>
+    <button id="pauseBtn" title="仅暂停页面自动轮询，不影响训练进程">⏸ 暂停刷新</button>
     <span id="clockTxt" class="muted" style="font-size:11px"></span>
   </div>
 </header>
+<div id="infoBanner" class="info-banner"></div>
+<div id="errBanner" class="err-banner"></div>
 
 <main>
   <div class="grid g-4">
     <div class="card">
-      <h3>最佳盲测胜率 <span id="evalPanelTag" class="muted"></span></h3>
-      <div class="kpi-val" id="kpiBestWr">--</div>
+      <h3><span id="bestCardTitle">最佳盲测胜率</span> <span id="evalPanelTag" class="muted"></span></h3>
+      <div class="kpi-val"><span id="kpiBestWr">--</span><span id="kpiBestGap" class="kpi-delta" style="display:none"></span></div>
       <div class="kpi-sub" id="kpiBestSub">等待数据...</div>
       <div class="kpi-sub" id="kpiBestGuard"></div>
-      <div class="progress-wrap">
-        <div id="progBar" class="progress-bar" style="width:0%"></div>
+      <div class="progress-outer">
         <div id="baseMark" class="progress-mark" style="display:none"><span id="baseMarkTxt"></span></div>
+        <div class="progress-wrap"><div id="progBar" class="progress-bar" style="width:0%"></div></div>
       </div>
-      <div class="kpi-sub" id="progCaption" style="display:flex;justify-content:space-between;margin-top:5px"></div>
+      <div class="kpi-sub" id="progCaption" style="display:flex;justify-content:space-between;margin-top:4px"></div>
     </div>
     <div class="card">
       <h3>近窗普通 A10 采样胜率 <span id="winFilterTag" class="muted"></span></h3>
       <div class="kpi-val" id="kpiTrainWr">--</div>
       <div class="kpi-sub" id="kpiTrainSub">--</div>
+      <div class="kpi-sub" id="kpiMacro2p" style="color:var(--cyan)"></div>
       <div class="kpi-sub" id="kpiRandBan"></div>
     </div>
     <div class="card">
@@ -1281,18 +1435,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="kpi-val" id="kpiUpdates">--</div>
       <div class="kpi-sub" id="kpiSamples">--</div>
       <div class="kpi-sub" id="kpiEta" style="color:var(--accent)">--</div>
+      <div class="mini-prog" title="距下次盲测步数进度"><div id="evalStepBar" style="width:0%"></div></div>
     </div>
     <div class="card">
-      <h3>算力吞吐与时间占比 <span id="hostTag" class="muted"></span></h3>
+      <h3>有效训练速率与耗时结构 <span id="hostTag" class="muted"></span></h3>
       <div class="kpi-val" id="kpiSpeed">--</div>
       <div class="kpi-sub" id="kpiCtrl">--</div>
       <div class="kpi-sub" id="kpiRuntime">--</div>
-      <div id="timeSplitBar" class="split-bar" title="训练反传 vs 等待采样耗时占比"></div>
+      <div id="timeSplitBar" class="split-bar" title="GPU 反传 vs 等待采样耗时占比"></div>
     </div>
   </div>
 
   <div class="card">
-    <h3>红绿灯健康体检 <span class="muted">绿=健康 · 黄=需关注 · 红=瓶颈（悬停查看说明）</span></h3>
+    <h3>红绿灯健康体检 <span class="muted">绿=健康 · 黄=需关注 · 红=瓶颈（悬停查看阈值与明细）</span></h3>
     <div id="healthStrip" class="health-strip"></div>
   </div>
 
@@ -1300,6 +1455,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h3>盲测里程碑胜率曲线（含分人数 & 95% CI）<span id="evalCountTag" class="muted"></span></h3>
       <div id="evalChart"></div>
+      <div id="evalRecentTbl" style="margin-top:10px"></div>
     </div>
     <div class="card">
       <h3>近窗训练胜率 & 均层走势 <span class="muted">普通 A10 对局（自动适配 0–100%）</span></h3>
@@ -1309,18 +1465,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   <div class="grid g-2">
     <div class="card">
-      <h3>Learner 诊断：策略 KL & 价值拟合 EV <span id="learnerDiagTag" class="muted"></span></h3>
+      <h3>
+        <span>Learner 诊断</span>
+        <span style="display:flex;align-items:center;gap:8px">
+          <span id="learnerDiagTag" class="muted"></span>
+          <span id="learnerTabs" class="seg-tabs">
+            <button data-tab="klev" class="active">KL &amp; EV</button>
+            <button data-tab="time">耗时拆解</button>
+            <button data-tab="ent">熵 &amp; RLOO</button>
+          </span>
+        </span>
+      </h3>
       <div id="learnerChart"></div>
+      <div id="evKindBox"></div>
     </div>
     <div class="card">
-      <h3>六教师单人蒸馏 & Random-Ban 泛化 <span id="distilTag" class="muted"></span></h3>
+      <h3><span id="distilTitle">教师单人蒸馏 &amp; 泛化</span> <span id="distilTag" class="muted"></span></h3>
       <div id="distilBox"></div>
     </div>
   </div>
 
   <div class="grid g-3">
     <div class="card">
-      <h3 id="matrixTitle">阵容胜率分析 <span class="muted">点击人数卡片可快速筛选 · 含目标配比 vs 实际占比</span></h3>
+      <h3 id="matrixTitle">阵容胜率分析 <span class="muted">点击人数卡片可快速筛选 · 黄框标出愚者组合 · 含目标配比 vs 实际步数占比</span></h3>
       <div id="partyCards" class="party-cards"></div>
       <div id="heatmapBox"></div>
       <div id="lineupTables" class="grid g-2" style="margin-top:12px"></div>
@@ -1345,7 +1512,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <h3>实时战报滚动流（最近 25 局完结对局）<span class="muted">含 1P/2P/3P/4P 与分叉/重放标记</span></h3>
+    <h3>
+      <span>实时战报滚动流（最近 25 局完结对局）</span>
+      <span id="feedTabs" class="seg-tabs">
+        <button data-src="all" class="active">全部</button>
+        <button data-src="normal">普通</button>
+        <button data-src="hard_fork">难局分叉</button>
+        <button data-src="rare_fork">稀有胜局</button>
+        <button data-src="hard_seed">败种重放</button>
+      </span>
+    </h3>
     <div class="scroll" id="feedBox"></div>
   </div>
 </main>
@@ -1353,6 +1529,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <script>
 let currentRun = new URLSearchParams(location.search).get('run') || '';
 let partyFilter = 'all';
+let learnerTab = 'klev';
+let feedSrcFilter = 'all';
+let lastData = null;
 let paused = false;
 let timer = null;
 
@@ -1383,7 +1562,7 @@ function partyTagClass(p) {
   return 'p4';
 }
 
-function renderEvalChart(hist, targetWr, baseline, universalBase) {
+function renderEvalChart(hist, targetWr, baseline, universalBase, is2pTarget) {
   if (!hist || !hist.length) {
     let hint = '暂无盲测记录（首个盲测点完成后自动绘制）';
     if (universalBase && universalBase.by_party) {
@@ -1393,12 +1572,12 @@ function renderEvalChart(hist, targetWr, baseline, universalBase) {
     }
     return `<div class="muted" style="padding:26px;text-align:center">${hint}</div>`;
   }
-  const W = 620, H = 225, pad = {l: 42, r: 16, t: 18, b: 30};
-  const xs = hist.map(d => d.updates);
-  const xMin = Math.min(...xs), xMax = Math.max(...xs) === xMin ? xMin + 1 : Math.max(...xs);
+  const W = 620, H = 220, pad = {l: 42, r: 16, t: 18, b: 30};
+  const xs = hist.map((d, idx) => idx);
+  const xMax = Math.max(1, xs.length - 1);
   const hasMultiParty = hist.some(d => d.by_party && Object.keys(d.by_party).length > 1);
   const yMax = hasMultiParty ? 1.0 : Math.max(0.6, Math.min(1.0, Math.max(targetWr + 0.08, ...hist.map(d => Math.min(1, d.ci95[1])))));
-  const sx = x => pad.l + ((x - xMin) / (xMax - xMin)) * (W - pad.l - pad.r);
+  const sx = i => pad.l + (i / xMax) * (W - pad.l - pad.r);
   const sy = y => H - pad.b - (Math.max(0, Math.min(yMax, y)) / yMax) * (H - pad.t - pad.b);
 
   let svg = `<svg viewBox="0 0 ${W} ${H}">`;
@@ -1409,46 +1588,67 @@ function renderEvalChart(hist, targetWr, baseline, universalBase) {
   }
   const ty = sy(targetWr);
   svg += `<line x1="${pad.l}" y1="${ty}" x2="${W-pad.r}" y2="${ty}" stroke="#34d399" stroke-width="1.3" stroke-dasharray="6,4"/>`;
-  svg += `<text x="${W-pad.r-2}" y="${ty-4}" fill="#34d399" font-size="10" text-anchor="end">目标 ${Math.round(targetWr*100)}%</text>`;
+  svg += `<text x="${W-pad.r-2}" y="${ty-4}" fill="#34d399" font-size="10" text-anchor="end">${is2pTarget ? '2P ' : ''}目标 ${Math.round(targetWr*100)}%</text>`;
   if (baseline && baseline.win_rate != null) {
     const by = sy(baseline.win_rate);
     svg += `<line x1="${pad.l}" y1="${by}" x2="${W-pad.r}" y2="${by}" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,4"/>`;
     svg += `<text x="${pad.l+4}" y="${by-4}" fill="#fbbf24" font-size="10">6专精基线 ${(baseline.win_rate*100).toFixed(1)}%</text>`;
   } else if (universalBase && universalBase.win_rate != null && hasMultiParty) {
-    const by = sy(universalBase.win_rate);
+    const uRef = (is2pTarget && universalBase.by_party && universalBase.by_party['2p']) ? universalBase.by_party['2p'].win_rate : universalBase.win_rate;
+    const by = sy(uRef);
     svg += `<line x1="${pad.l}" y1="${by}" x2="${W-pad.r}" y2="${by}" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,4"/>`;
-    svg += `<text x="${pad.l+4}" y="${by-4}" fill="#fbbf24" font-size="10">Universal 基线 ${(universalBase.win_rate*100).toFixed(1)}%</text>`;
+    svg += `<text x="${pad.l+4}" y="${by-4}" fill="#fbbf24" font-size="10">Universal ${is2pTarget ? '2P ' : ''}基线 ${(uRef*100).toFixed(1)}%</text>`;
   }
-  // Confidence band for overall
-  const upper = hist.map(d => `${sx(d.updates).toFixed(1)},${sy(d.ci95[1]).toFixed(1)}`).join(' ');
-  const lower = [...hist].reverse().map(d => `${sx(d.updates).toFixed(1)},${sy(d.ci95[0]).toFixed(1)}`).join(' ');
-  svg += `<polygon points="${upper} ${lower}" fill="rgba(86,180,255,0.12)"/>`;
-  // Per-party lines in mixed mode
+  const upper = hist.map((d, i) => `${sx(i).toFixed(1)},${sy(d.ci95[1]).toFixed(1)}`).join(' ');
+  const lower = [...hist].map((d, i) => [d, i]).reverse().map(([d, i]) => `${sx(i).toFixed(1)},${sy(d.ci95[0]).toFixed(1)}`).join(' ');
+  svg += `<polygon points="${upper} ${lower}" fill="rgba(86,180,255,0.11)"/>`;
   if (hasMultiParty) {
-    const pColors = { '2p': '#38bdf8', '3p': '#a78bfa', '4p': '#34d399' };
-    for (const [pk, col] of Object.entries(pColors)) {
-      const pPts = hist.filter(d => d.by_party && d.by_party[pk] && d.by_party[pk].games > 0)
-        .map(d => `${sx(d.updates).toFixed(1)},${sy(d.by_party[pk].win_rate).toFixed(1)}`).join(' ');
-      if (pPts) svg += `<polyline points="${pPts}" fill="none" stroke="${col}" stroke-width="1.5" stroke-dasharray="4,2" opacity="0.9"/>`;
+    const pStyles = {
+      '2p': {col: '#38bdf8', w: is2pTarget ? 2.4 : 1.6, dash: is2pTarget ? '' : '4,2'},
+      '3p': {col: '#a78bfa', w: 1.5, dash: '4,2'},
+      '4p': {col: '#34d399', w: 1.5, dash: '4,2'},
+    };
+    for (const [pk, st] of Object.entries(pStyles)) {
+      const pPts = hist.map((d, i) => [d, i]).filter(([d]) => d.by_party && d.by_party[pk] && d.by_party[pk].games > 0)
+        .map(([d, i]) => `${sx(i).toFixed(1)},${sy(d.by_party[pk].win_rate).toFixed(1)}`).join(' ');
+      if (pPts) svg += `<polyline points="${pPts}" fill="none" stroke="${st.col}" stroke-width="${st.w}" ${st.dash ? `stroke-dasharray="${st.dash}"` : ''} opacity="0.95"/>`;
     }
   }
-  const pts = hist.map(d => `${sx(d.updates).toFixed(1)},${sy(d.win_rate).toFixed(1)}`).join(' ');
-  svg += `<polyline points="${pts}" fill="none" stroke="#56b4ff" stroke-width="2.2"/>`;
-  for (const d of hist) {
-    const cx = sx(d.updates), cy = sy(d.win_rate);
+  const pts = hist.map((d, i) => `${sx(i).toFixed(1)},${sy(d.win_rate).toFixed(1)}`).join(' ');
+  svg += `<polyline points="${pts}" fill="none" stroke="#56b4ff" stroke-width="${is2pTarget ? 1.8 : 2.3}" opacity="${is2pTarget ? 0.78 : 1}"/>`;
+  hist.forEach((d, i) => {
+    const cx = sx(i), cy = sy(d.win_rate);
     const col = d.games >= 200 ? '#34d399' : '#56b4ff';
-    const r = d.games >= 400 ? 4.4 : 3.2;
-    const bpTxt = d.by_party ? Object.entries(d.by_party).map(([k, v]) => `${k.toUpperCase()}:${(v.win_rate*100).toFixed(0)}%`).join(' ') : '';
-    svg += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" stroke="#0b1020" stroke-width="1"><title>u=${d.updates} · ${d.wins}/${d.games} (${(d.win_rate*100).toFixed(1)}%) ${bpTxt} · 均层 ${d.mean_floor}</title></circle>`;
-  }
+    const r = d.games >= 400 ? 4.0 : 3.0;
+    const bpTxt = d.by_party ? Object.entries(d.by_party).map(([k, v]) => `${k.toUpperCase()}:${(v.win_rate*100).toFixed(1)}%`).join(' ') : '';
+    svg += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" stroke="#080d1a" stroke-width="1"><title>#${i+1} u=${d.updates} · ${d.wins}/${d.games} (${(d.win_rate*100).toFixed(1)}%) ${bpTxt} · 均层 ${d.mean_floor}</title></circle>`;
+    if (is2pTarget && d.by_party && d.by_party['2p'] && d.by_party['2p'].games > 0) {
+      svg += `<circle cx="${cx}" cy="${sy(d.by_party['2p'].win_rate)}" r="3.4" fill="#38bdf8" stroke="#080d1a" stroke-width="1"><title>#${i+1} u=${d.updates} · 2P ${(d.by_party['2p'].win_rate*100).toFixed(1)}% (${d.by_party['2p'].wins}/${d.by_party['2p'].games})</title></circle>`;
+    }
+  });
   const last = hist[hist.length - 1];
   const legend = hasMultiParty
-    ? `<text x="${pad.l}" y="${H-8}" fill="#56b4ff" font-size="10">━综合</text><text x="${pad.l+42}" y="${H-8}" fill="#38bdf8" font-size="10">╌2P</text><text x="${pad.l+74}" y="${H-8}" fill="#a78bfa" font-size="10">╌3P</text><text x="${pad.l+106}" y="${H-8}" fill="#34d399" font-size="10">╌4P</text>`
-    : `<text x="${pad.l}" y="${H-8}" fill="#8fa2c9" font-size="10">u=${xMin}</text>`;
+    ? `<text x="${pad.l}" y="${H-8}" fill="#56b4ff" font-size="10">━综合</text><text x="${pad.l+42}" y="${H-8}" fill="#38bdf8" font-size="10">${is2pTarget ? '━2P(主)' : '╌2P'}</text><text x="${pad.l+92}" y="${H-8}" fill="#a78bfa" font-size="10">╌3P</text><text x="${pad.l+124}" y="${H-8}" fill="#34d399" font-size="10">╌4P</text>`
+    : `<text x="${pad.l}" y="${H-8}" fill="#8fa2c9" font-size="10">#1 u=${hist[0].updates}</text>`;
   svg += legend;
-  svg += `<text x="${W-pad.r}" y="${H-8}" fill="#8fa2c9" font-size="10" text-anchor="end">u=${last.updates} (最新 ${(last.win_rate*100).toFixed(1)}%)</text>`;
+  svg += `<text x="${W-pad.r}" y="${H-8}" fill="#8fa2c9" font-size="10" text-anchor="end">按轮次序 · 最新 u=${last.updates} (${(last.win_rate*100).toFixed(1)}%)</text>`;
   svg += `</svg>`;
   return svg;
+}
+
+function renderEvalRecentTable(hist, bestEval) {
+  if (!hist || !hist.length) return '';
+  const recent = hist.slice(-6).reverse();
+  let h = `<table class="tbl"><thead><tr><th>轮次 / u</th><th>综合</th><th>2P</th><th>3P</th><th>4P</th><th>均层</th><th>耗时</th></tr></thead><tbody>`;
+  for (const r of recent) {
+    const bp = r.by_party || {};
+    const isBest = bestEval && r.updates === bestEval.updates && r.win_rate === bestEval.win_rate && r.games === bestEval.games;
+    const fP = k => (bp[k] && bp[k].games > 0) ? `<b>${(bp[k].win_rate*100).toFixed(1)}%</b>` : '<span class="muted">--</span>';
+    const dur = r.elapsed_s ? `${Math.round(r.elapsed_s / 60)}m` : '--';
+    h += `<tr class="${isBest ? 'hl-best' : ''}"><td>u=${r.updates}${isBest ? ' ⭐' : ''}</td><td><b>${(r.win_rate*100).toFixed(1)}%</b> <span class="muted">(${r.wins}/${r.games})</span></td><td>${fP('2p')}</td><td>${fP('3p')}</td><td>${fP('4p')}</td><td>${r.mean_floor}F</td><td class="muted">${dur}</td></tr>`;
+  }
+  h += `</tbody></table>`;
+  return h;
 }
 
 function renderTrainChart(series) {
@@ -1482,29 +1682,107 @@ function renderTrainChart(series) {
   return svg;
 }
 
-function renderLearnerChart(series) {
+function renderLearnerChart(series, tab) {
   if (!series || series.length < 2) return '<div class="muted" style="padding:26px;text-align:center">等待 Learner 更新数据...</div>';
-  const W = 620, H = 205, pad = {l: 48, r: 44, t: 16, b: 28};
-  const klMax = Math.max(0.01, ...series.map(d => d.kl || 0)) * 1.15;
+  const W = 620, H = 195, pad = {l: 48, r: 44, t: 16, b: 28};
+  const sx = i => pad.l + (i / (series.length - 1)) * (W - pad.l - pad.r);
+  const last = series[series.length - 1];
+  let svg = `<svg viewBox="0 0 ${W} ${H}">`;
+
+  if (tab === 'time') {
+    const tMax = Math.max(40, ...series.map(d => (d.t_tr || 0) + (d.wait || 0))) * 1.1;
+    const sy = v => H - pad.b - (Math.max(0, Math.min(tMax, v)) / tMax) * (H - pad.t - pad.b);
+    for (let i = 0; i <= 4; i++) {
+      const val = tMax * (i / 4);
+      const py = sy(val);
+      svg += `<line x1="${pad.l}" y1="${py}" x2="${W-pad.r}" y2="${py}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${pad.l-6}" y="${py+4}" fill="#8fa2c9" font-size="10" text-anchor="end">${Math.round(val)}s</text>`;
+    }
+    const pTr = series.map((d, i) => `${sx(i).toFixed(1)},${sy(d.t_tr || 0).toFixed(1)}`).join(' ');
+    const pWt = series.map((d, i) => `${sx(i).toFixed(1)},${sy(d.wait || 0).toFixed(1)}`).join(' ');
+    svg += `<polyline points="${pTr}" fill="none" stroke="#56b4ff" stroke-width="2.1"/>`;
+    svg += `<polyline points="${pWt}" fill="none" stroke="#fbbf24" stroke-width="1.9" stroke-dasharray="4,2"/>`;
+    svg += `<text x="${pad.l}" y="${H-8}" fill="#56b4ff" font-size="10">━ GPU 反传 (${(last.t_tr ?? 0).toFixed(1)}s)</text>`;
+    svg += `<text x="${pad.l+132}" y="${H-8}" fill="#fbbf24" font-size="10">╌ 等采样 (${(last.wait ?? 0).toFixed(1)}s)</text>`;
+  } else if (tab === 'ent') {
+    const entMax = Math.max(1.5, ...series.map(d => d.ent || 0)) * 1.15;
+    const rMax = Math.max(3, ...series.map(d => d.rloo || 0));
+    const syE = v => H - pad.b - (Math.max(0, Math.min(entMax, v)) / entMax) * (H - pad.t - pad.b);
+    const syR = v => H - pad.b - (Math.max(0, Math.min(rMax, v)) / rMax) * (H - pad.t - pad.b);
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const py = H - pad.b - frac * (H - pad.t - pad.b);
+      svg += `<line x1="${pad.l}" y1="${py}" x2="${W-pad.r}" y2="${py}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${pad.l-6}" y="${py+4}" fill="#a78bfa" font-size="10" text-anchor="end">${(entMax * frac).toFixed(2)}</text>`;
+      svg += `<text x="${W-pad.r+5}" y="${py+4}" fill="#34d399" font-size="10">${Math.round(rMax * frac)}</text>`;
+    }
+    const pEnt = series.filter(d => d.ent != null).map((d, i, arr) => `${(pad.l + (i/Math.max(1,arr.length-1))*(W-pad.l-pad.r)).toFixed(1)},${syE(d.ent).toFixed(1)}`).join(' ');
+    const pR = series.map((d, i) => `${sx(i).toFixed(1)},${syR(d.rloo || 0).toFixed(1)}`).join(' ');
+    if (pEnt) svg += `<polyline points="${pEnt}" fill="none" stroke="#a78bfa" stroke-width="2.1"/>`;
+    svg += `<polyline points="${pR}" fill="none" stroke="#34d399" stroke-width="1.6" stroke-dasharray="3,2"/>`;
+    svg += `<text x="${pad.l}" y="${H-8}" fill="#a78bfa" font-size="10">━ 战斗基准熵 (${last.ent != null ? last.ent.toFixed(3) : '--'})</text>`;
+    svg += `<text x="${pad.l+152}" y="${H-8}" fill="#34d399" font-size="10">╌ RLOO 兄弟组 (${last.rloo ?? 0})</text>`;
+  } else {
+    const klMax = Math.max(0.01, ...series.map(d => d.kl || 0)) * 1.15;
+    const syK = k => H - pad.b - (Math.max(0, Math.min(klMax, k)) / klMax) * (H - pad.t - pad.b);
+    const syE = e => H - pad.b - Math.max(0, Math.min(1, e)) * (H - pad.t - pad.b);
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const py = H - pad.b - frac * (H - pad.t - pad.b);
+      svg += `<line x1="${pad.l}" y1="${py}" x2="${W-pad.r}" y2="${py}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${pad.l-6}" y="${py+4}" fill="#fbbf24" font-size="10" text-anchor="end">${(klMax * frac).toFixed(4)}</text>`;
+      svg += `<text x="${W-pad.r+5}" y="${py+4}" fill="#34d399" font-size="10">${frac.toFixed(2)}</text>`;
+    }
+    const pEv = series.map((d, i) => `${sx(i).toFixed(1)},${syE(d.ev ?? 0).toFixed(1)}`).join(' ');
+    const pKl = series.map((d, i) => `${sx(i).toFixed(1)},${syK(d.kl ?? 0).toFixed(1)}`).join(' ');
+    svg += `<polyline points="${pEv}" fill="none" stroke="#34d399" stroke-width="2.1"/>`;
+    svg += `<polyline points="${pKl}" fill="none" stroke="#fbbf24" stroke-width="2.0"/>`;
+    svg += `<text x="${pad.l}" y="${H-8}" fill="#fbbf24" font-size="10">━ approx_kl (${last.kl.toFixed(4)})</text>`;
+    svg += `<text x="${pad.l+132}" y="${H-8}" fill="#34d399" font-size="10">━ 价值 EV (${(last.ev ?? 0).toFixed(3)})</text>`;
+  }
+  svg += `<text x="${W-pad.r}" y="${H-8}" fill="#8fa2c9" font-size="10" text-anchor="end">u=${series[0].u} → u=${last.u}</text>`;
+  svg += `</svg>`;
+  return svg;
+}
+
+function renderEvByKind(evList) {
+  if (!evList || !evList.length) return '';
+  let h = `<div class="ev-chips">`;
+  for (const item of evList) {
+    const v = Math.max(0, Math.min(1, item.ev));
+    const col = item.ev >= 0.75 ? '#34d399' : (item.ev >= 0.55 ? '#56b4ff' : '#fbbf24');
+    h += `<div class="ev-chip" title="${item.kind} Critic 解释方差 ${item.ev.toFixed(3)}">
+      <div class="et"><span>${item.zh}</span><b style="color:${col}">${item.ev.toFixed(3)}</b></div>
+      <div class="eb"><div style="width:${(v*100).toFixed(1)}%;background:${col}"></div></div>
+    </div>`;
+  }
+  h += `</div>`;
+  return h;
+}
+
+function renderDistilChart(series) {
+  if (!series || series.length < 2) return '';
+  const W = 560, H = 128, pad = {l: 40, r: 40, t: 12, b: 24};
+  const klMax = Math.max(0.35, ...series.map(d => d.kl || 0)) * 1.15;
   const sx = i => pad.l + (i / (series.length - 1)) * (W - pad.l - pad.r);
   const syK = k => H - pad.b - (Math.max(0, Math.min(klMax, k)) / klMax) * (H - pad.t - pad.b);
-  const syE = e => H - pad.b - Math.max(0, Math.min(1, e)) * (H - pad.t - pad.b);
-  let svg = `<svg viewBox="0 0 ${W} ${H}">`;
-  for (let i = 0; i <= 4; i++) {
-    const frac = i / 4;
+  const syA = a => H - pad.b - Math.max(0, Math.min(1, a)) * (H - pad.t - pad.b);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" style="margin-top:8px">`;
+  for (let i = 0; i <= 2; i++) {
+    const frac = i / 2;
     const py = H - pad.b - frac * (H - pad.t - pad.b);
     svg += `<line x1="${pad.l}" y1="${py}" x2="${W-pad.r}" y2="${py}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
-    svg += `<text x="${pad.l-6}" y="${py+4}" fill="#fbbf24" font-size="10" text-anchor="end">${(klMax * frac).toFixed(4)}</text>`;
-    svg += `<text x="${W-pad.r+5}" y="${py+4}" fill="#34d399" font-size="10">${(frac).toFixed(2)}</text>`;
+    svg += `<text x="${pad.l-5}" y="${py+3}" fill="#56b4ff" font-size="9" text-anchor="end">${(klMax*frac).toFixed(2)}</text>`;
+    svg += `<text x="${W-pad.r+5}" y="${py+3}" fill="#34d399" font-size="9">${Math.round(frac*100)}%</text>`;
   }
-  const pEv = series.map((d, i) => `${sx(i).toFixed(1)},${syE(d.ev ?? 0).toFixed(1)}`).join(' ');
-  const pKl = series.map((d, i) => `${sx(i).toFixed(1)},${syK(d.kl ?? 0).toFixed(1)}`).join(' ');
-  svg += `<polyline points="${pEv}" fill="none" stroke="#34d399" stroke-width="2.0"/>`;
-  svg += `<polyline points="${pKl}" fill="none" stroke="#fbbf24" stroke-width="2.0"/>`;
+  const pK = series.map((d, i) => `${sx(i).toFixed(1)},${syK(d.kl || 0).toFixed(1)}`).join(' ');
+  const pA = series.map((d, i) => `${sx(i).toFixed(1)},${syA(d.agree || 0).toFixed(1)}`).join(' ');
+  svg += `<polyline points="${pA}" fill="none" stroke="#34d399" stroke-width="1.8"/>`;
+  svg += `<polyline points="${pK}" fill="none" stroke="#56b4ff" stroke-width="2.0"/>`;
   const last = series[series.length - 1];
-  svg += `<text x="${pad.l}" y="${H-8}" fill="#fbbf24" font-size="10">━ approx_kl (${last.kl.toFixed(4)})</text>`;
-  svg += `<text x="${pad.l+132}" y="${H-8}" fill="#34d399" font-size="10">━ 价值 EV (${(last.ev ?? 0).toFixed(3)})</text>`;
-  svg += `<text x="${W-pad.r}" y="${H-8}" fill="#8fa2c9" font-size="10" text-anchor="end">u=${series[0].u} → u=${last.u}</text>`;
+  svg += `<text x="${pad.l}" y="${H-6}" fill="#56b4ff" font-size="9.5">━ 教师 KL (${last.kl.toFixed(3)})</text>`;
+  svg += `<text x="${pad.l+118}" y="${H-6}" fill="#34d399" font-size="9.5">━ 一致率 (${(last.agree*100).toFixed(1)}%)</text>`;
+  svg += `<text x="${W-pad.r}" y="${H-6}" fill="#8fa2c9" font-size="9.5" text-anchor="end">u=${series[0].u} → u=${last.u}</text>`;
   svg += `</svg>`;
   return svg;
 }
@@ -1512,16 +1790,20 @@ function renderLearnerChart(series) {
 function renderDistilPanel(distil, rb) {
   let html = '';
   if (distil && distil.enabled) {
-    const modeTxt = distil.solo_only ? '仅单人 (solo-only)' : '全帧 (per-seat)';
+    const rolesZh = distil.roles_zh || [];
+    const scopeTxt = (rolesZh.length && rolesZh.length < 6) ? `仅 ${rolesZh.join('+')}` : '全 6 角色';
+    const thirdCard = (distil.v_coef && distil.v_coef > 0)
+      ? `<div class="mini-stat"><div class="mt">价值蒸馏 MSE / 倍率</div><div class="mv">${distil.v_mse != null ? distil.v_mse.toFixed(3) : '--'} <span class="muted" style="font-size:11px">×${distil.lr_scale ?? '--'}</span></div></div>`
+      : `<div class="mini-stat"><div class="mt">单步 KL / 耗时</div><div class="mv">${distil.step_kl != null ? distil.step_kl.toFixed(4) : '--'} <span class="muted" style="font-size:11px">${distil.ms != null ? (distil.ms/1000).toFixed(1)+'s' : ''}</span></div></div>`;
     html += `<div class="mini-grid">
-      <div class="mini-stat"><div class="mt">教师策略 KL</div><div class="mv" style="color:var(--accent)">${distil.kl != null ? distil.kl.toFixed(3) : '--'}</div></div>
+      <div class="mini-stat"><div class="mt">教师策略 KL (${scopeTxt})</div><div class="mv" style="color:var(--accent)">${distil.kl != null ? distil.kl.toFixed(3) : '--'}</div></div>
       <div class="mini-stat"><div class="mt">首选动作一致率</div><div class="mv" style="color:var(--ok)">${distil.agree != null ? (distil.agree*100).toFixed(1)+'%' : '--'}</div></div>
-      <div class="mini-stat"><div class="mt">价值蒸馏 MSE / 倍率</div><div class="mv">${distil.v_mse != null ? distil.v_mse.toFixed(3) : '--'} <span class="muted" style="font-size:11px">×${distil.lr_scale ?? '--'}</span></div></div>
+      ${thirdCard}
     </div>`;
     const chars = (distil.by_character || []).filter(c => c.kl != null);
     if (chars.length) {
       const maxC = Math.max(0.4, ...chars.map(c => c.kl));
-      html += `<div class="muted" style="font-size:11px;margin-bottom:5px">各角色离 v2.2 专精教师距离（近 8 次蒸馏均值 KL，越低越接近专精）</div>`;
+      html += `<div class="muted" style="font-size:11px;margin-bottom:5px">目标角色离 v2.2 专精教师距离（近 8 次均值 KL，越低越接近专精）</div>`;
       html += chars.map(c => {
         const col = c.kl <= 0.18 ? '#34d399' : (c.kl <= 0.35 ? '#56b4ff' : '#fbbf24');
         return `<div class="bar-row" style="grid-template-columns:96px 1fr 64px"><div><b>${c.zh}</b></div>` +
@@ -1529,14 +1811,15 @@ function renderDistilPanel(distil, rb) {
                `<div style="text-align:right"><b>${c.kl.toFixed(3)}</b></div></div>`;
       }).join('');
     } else {
-      html += `<div class="muted" style="font-size:12px;margin-bottom:8px">已开启 ${modeTxt}（每 ${distil.every || '--'} 步 · ${distil.target_rows || '--'} 行），等待首批蒸馏记录...</div>`;
+      html += `<div class="muted" style="font-size:12px;margin-bottom:8px">已开启 ${scopeTxt}（每 ${distil.every || '--'} 步 · ${distil.target_rows || '--'} 行 · coef=${distil.coef}），等待首批蒸馏记录...</div>`;
     }
+    html += renderDistilChart(distil.series);
   } else {
-    html += `<div class="muted" style="font-size:12px;margin-bottom:10px">当前运行未启用六教师单人蒸馏（纯 PPO 模式）</div>`;
+    html += `<div class="muted" style="font-size:12px;margin-bottom:10px">当前运行未启用教师单人蒸馏（纯多人 PPO 模式）</div>`;
   }
   if (rb && rb.enabled) {
     const share = rb.ban_episode_share != null ? (rb.ban_episode_share * 100).toFixed(1) + '%' : '--';
-    html += `<div style="margin-top:10px;padding-top:9px;border-top:1px solid rgba(36,51,86,.7);display:flex;flex-wrap:wrap;gap:12px;font-size:12px">
+    html += `<div style="margin-top:10px;padding-top:9px;border-top:1px solid rgba(34,50,84,.7);display:flex;flex-wrap:wrap;gap:12px;font-size:12px">
       <span>🎲 <b>Random-Ban 禁卡泛化</b>：实测占比 <b>${share}</b> (目标 ${(rb.p_episode*100).toFixed(0)}%)</span>
       <span>禁卡局 <b>${pct(rb.ban_win_rate)}</b> <span class="muted">(${rb.ban_games}局)</span></span>
       <span>正常局 <b>${pct(rb.free_win_rate)}</b> <span class="muted">(${rb.free_games}局)</span></span>
@@ -1548,10 +1831,11 @@ function renderDistilPanel(distil, rb) {
 function renderHeatmap(hm, roles) {
   if (!hm || !hm.length) return '';
   let h = `<table class="hm"><thead><tr><th>2P 组合</th>`;
-  for (const r of roles) h += `<th>${r.short_zh}</th>`;
+  for (const r of roles) h += `<th class="${r.role === 'FOOL' ? 'fool-h' : ''}">${r.short_zh}</th>`;
   h += `</tr></thead><tbody>`;
   hm.forEach((row, i) => {
-    h += `<tr><th>${roles[i].short_zh}</th>`;
+    const isFoolRow = roles[i].role === 'FOOL';
+    h += `<tr><th class="${isFoolRow ? 'fool-h' : ''}">${roles[i].short_zh}</th>`;
     row.forEach((c, j) => {
       if (j < i) {
         h += `<td style="background:rgba(15,23,42,.35);color:#475569;font-weight:400">·</td>`;
@@ -1560,7 +1844,8 @@ function renderHeatmap(hm, roles) {
         const wTxt = c.win_rate == null ? '--' : (c.win_rate * 100).toFixed(0) + '%';
         const sub = c.games ? `${c.games}局·F${c.mean_floor}` : '0局';
         const tag = c.a8_bridge ? ' 🌉' : '';
-        h += `<td style="background:${bg}" title="${c.lineup} | 胜率 ${pct(c.win_rate)} (${c.wins}/${c.games}) | 均层 ${c.mean_floor ?? '--'} | 采样权重 ${(c.weight*100).toFixed(1)}%">${wTxt}${tag}<span class="s">${sub}</span></td>`;
+        const foolCls = (c.r1 === 'FOOL' || c.r2 === 'FOOL') ? 'fool-cell' : '';
+        h += `<td class="${foolCls}" style="background:${bg}" title="${c.lineup} | 胜率 ${pct(c.win_rate)} (${c.wins}/${c.games}) | 均层 ${c.mean_floor ?? '--'} | 采样权重 ${(c.weight*100).toFixed(1)}%">${wTxt}${tag}<span class="s">${sub}</span></td>`;
       }
     });
     h += `</tr>`;
@@ -1579,6 +1864,18 @@ function renderLineupTable(title, rows) {
   }
   h += `</tbody></table></div>`;
   return h;
+}
+
+function renderFeed(feed) {
+  const rows = (feed || []).filter(e => feedSrcFilter === 'all' || e.source === feedSrcFilter);
+  if (!rows.length) return '<div class="muted" style="padding:18px;text-align:center">当前筛选下暂无战报</div>';
+  return `<table class="tbl"><thead><tr><th>时间</th><th>人数</th><th>来源</th><th>阵容</th><th>结果</th><th>楼层</th><th>击杀者</th><th>步数</th><th>用时</th></tr></thead><tbody>` +
+    rows.map(e => {
+      const pCls = partyTagClass(e.party);
+      return `<tr><td class="muted">${e.ts}</td><td><span class="tag ${pCls}">${e.party}</span></td><td><span class="tag src">${e.source_zh}</span></td>` +
+             `<td>${e.lineup_zh}</td><td><span class="tag ${e.win?'win':'loss'}">${e.win?'胜':'负'}</span></td>` +
+             `<td>${e.floor}F</td><td class="muted">${e.killer || '--'}</td><td>${e.decisions}</td><td class="muted">${e.seconds}s</td></tr>`;
+    }).join('') + `</tbody></table>`;
 }
 
 function setPartyFilter(p) {
@@ -1609,8 +1906,19 @@ async function loadRuns() {
 async function refresh() {
   if (!currentRun) return;
   const win = $('winSelect').value;
-  const res = await fetch(`/api/status?run=${encodeURIComponent(currentRun)}&window=${win}&party=${partyFilter}`);
-  const d = await res.json();
+  let d;
+  try {
+    const res = await fetch(`/api/status?run=${encodeURIComponent(currentRun)}&window=${win}&party=${partyFilter}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    d = await res.json();
+    $('errBanner').style.display = 'none';
+  } catch (err) {
+    const eb = $('errBanner');
+    eb.textContent = `⚠ 监控数据拉取失败（${err.message}），将在 5 秒后自动重试...`;
+    eb.style.display = 'block';
+    return;
+  }
+  lastData = d;
 
   $('clockTxt').textContent = `刷新于 ${d.generated_ts}`;
   const pb = $('phaseBadge');
@@ -1618,25 +1926,65 @@ async function refresh() {
   $('phaseText').textContent = d.phase.zh;
   $('phaseDetail').textContent = d.phase.detail;
 
-  // Best eval KPI + progress bar + 3P/4P non-regression guardrails
+  // Train pause/resume control button state
+  const ctrl = d.control || {};
+  const tbtn = $('trainCtrlBtn');
+  if (ctrl.pausing) {
+    tbtn.style.display = 'inline-block';
+    tbtn.disabled = true;
+    tbtn.className = 'btn-warn';
+    tbtn.dataset.action = '';
+    tbtn.textContent = '⏳ 正在保存暂停...';
+  } else if (ctrl.can_pause) {
+    tbtn.style.display = 'inline-block';
+    tbtn.disabled = false;
+    tbtn.className = 'btn-danger';
+    tbtn.dataset.action = 'pause';
+    tbtn.textContent = ctrl.has_eval ? '⏹ 盲测后暂停训练' : '⏹ 暂停训练';
+  } else if (ctrl.can_resume) {
+    tbtn.style.display = 'inline-block';
+    tbtn.disabled = false;
+    tbtn.className = 'btn-resume';
+    tbtn.dataset.action = 'resume';
+    tbtn.textContent = '▶ 恢复训练';
+  } else {
+    tbtn.style.display = 'none';
+  }
+
+  // Best eval KPI + progress bar aligned to target metric (2P when --target-2p-win-rate is active)
   const be = d.best_eval;
   const tgt = d.target_win_rate || 0.5;
   const is2pTarget = d.target_metric === '2p';
   const gr = d.guardrails || {};
+  $('bestCardTitle').textContent = is2pTarget ? '最佳盲测 2P 胜率（主目标）' : '最佳盲测胜率';
   $('evalPanelTag').textContent = d.progress.eval_panel || d.party_mode.toUpperCase();
   if (be) {
     const bpBe = be.by_party || {};
-    const curWr = (is2pTarget && bpBe['2p'] && bpBe['2p'].games > 0) ? bpBe['2p'].win_rate : be.win_rate;
-    $('kpiBestWr').textContent = `${(be.win_rate * 100).toFixed(2)}%`;
+    const has2p = is2pTarget && bpBe['2p'] && bpBe['2p'].games > 0;
+    const curWr = has2p ? bpBe['2p'].win_rate : be.win_rate;
+    $('kpiBestWr').textContent = `${(curWr * 100).toFixed(2)}%`;
+    const gap = (tgt - curWr) * 100;
+    const gapEl = $('kpiBestGap');
+    gapEl.style.display = 'inline-block';
+    gapEl.textContent = gap > 0 ? `距目标 -${gap.toFixed(1)}pp` : '已达标';
+    gapEl.style.color = gap > 0 ? 'var(--accent)' : 'var(--ok)';
+    if (has2p) {
+      $('kpiBestSub').textContent = `2P ${bpBe['2p'].wins}/${bpBe['2p'].games} (均层 ${bpBe['2p'].mean_floor}F) · 综合 ${(be.win_rate*100).toFixed(1)}% (${be.wins}/${be.games}) · u=${be.updates}`;
+    } else {
+      $('kpiBestSub').textContent = `${be.wins}/${be.games} 局 (CI ${(be.ci95[0]*100).toFixed(1)}%-${(be.ci95[1]*100).toFixed(1)}%) · 均层 ${be.mean_floor} · u=${be.updates}`;
+    }
     const bpSummary = ['2p', '3p', '4p'].filter(k => bpBe[k] && bpBe[k].games > 0)
-      .map(k => `${k.toUpperCase()} ${(bpBe[k].win_rate*100).toFixed(1)}%`).join(' · ');
-    $('kpiBestSub').textContent = `${be.wins}/${be.games} 局 (CI ${(be.ci95[0]*100).toFixed(1)}%-${(be.ci95[1]*100).toFixed(1)}%) · 均层 ${be.mean_floor} · u=${be.updates}`;
+      .map(k => {
+        const gMin = k === '3p' ? gr.min_3p_wr : (k === '4p' ? gr.min_4p_wr : null);
+        const okTag = gMin ? (bpBe[k].win_rate >= gMin ? '✓' : '⚠') : '';
+        return `${k.toUpperCase()} ${(bpBe[k].win_rate*100).toFixed(1)}%${okTag}`;
+      }).join(' · ');
     $('kpiBestGuard').innerHTML = bpSummary ? `<span style="color:var(--accent)">${bpSummary}</span>` : '';
-    const frac = Math.min(100, (curWr / tgt) * 100);
-    $('progBar').style.width = `${frac.toFixed(1)}%`;
+    $('progBar').style.width = `${Math.min(100, (curWr / tgt) * 100).toFixed(1)}%`;
   } else {
     $('kpiBestWr').textContent = '--';
-    $('kpiBestSub').textContent = '尚无盲测记录（首次盲测在 u=' + (d.progress.next_eval_updates || 240) + '）';
+    $('kpiBestGap').style.display = 'none';
+    $('kpiBestSub').textContent = '尚无盲测记录（首次盲测在 u=' + (d.progress.next_eval_updates || 200) + '）';
     const gTxt = [
       gr.min_3p_wr ? `3P≥${Math.round(gr.min_3p_wr*100)}%` : '',
       gr.min_4p_wr ? `4P≥${Math.round(gr.min_4p_wr*100)}%` : '',
@@ -1648,42 +1996,51 @@ async function refresh() {
   const refWr = refMark ? ((is2pTarget && refMark.by_party && refMark.by_party['2p']) ? refMark.by_party['2p'].win_rate : refMark.win_rate) : null;
   if (refMark && refWr != null) {
     const bm = $('baseMark');
-    const bfrac = Math.min(98, (refWr / tgt) * 100);
     bm.style.display = 'block';
-    bm.style.left = `${bfrac.toFixed(1)}%`;
-    $('baseMarkTxt').textContent = `${d.specialist_baseline ? '专精' : 'Universal'} ${(refWr*100).toFixed(1)}%`;
+    bm.style.left = `${Math.min(96, Math.max(4, (refWr / tgt) * 100)).toFixed(1)}%`;
+    $('baseMarkTxt').textContent = `${d.specialist_baseline ? '专精' : '基线'} ${(refWr*100).toFixed(1)}%`;
   } else {
     $('baseMark').style.display = 'none';
   }
   $('progCaption').innerHTML = `<span>0%</span><span>${is2pTarget ? '2P ' : ''}目标 ${(tgt*100).toFixed(0)}%</span>`;
 
-  // Window summary KPI
+  // Window summary KPI + macro 2P balanced WR
   const ws = d.window_summary;
   $('winFilterTag').textContent = partyFilter === 'all' ? d.party_mode.toUpperCase() : partyFilter.toUpperCase();
   $('kpiTrainWr').textContent = pct(ws.win_rate);
   $('kpiTrainSub').textContent = `${ws.wins}/${ws.games} 局 (CI ${(ws.ci95[0]*100).toFixed(1)}%-${(ws.ci95[1]*100).toFixed(1)}%) · 均层 ${ws.mean_floor}/46`;
+  const m2 = ws.macro_2p || {};
+  $('kpiMacro2p').textContent = m2.macro_wr != null
+    ? `2P 等权宏均 ${(m2.macro_wr*100).toFixed(1)}%（愚者 ${pct(m2.fool_wr)} · 非愚者 ${pct(m2.nofool_wr)}）` : '';
   const rb = d.random_ban || {};
   $('kpiRandBan').textContent = rb.enabled && rb.free_win_rate != null
     ? `正常局 ${(rb.free_win_rate*100).toFixed(1)}% · 禁卡局 ${pct(rb.ban_win_rate)}` : '';
 
-  // Progress KPI
+  // Progress KPI + eval progress bar
   const pr = d.progress;
   $('modeTag').textContent = pr.profile || '';
   $('kpiUpdates').textContent = `u = ${fmtNum(pr.updates)}`;
   const warmTxt = (pr.warmup_updates && pr.updates < pr.warmup_updates) ? ` · 热身 ${pr.updates}/${pr.warmup_updates}` : '';
   $('kpiSamples').textContent = `累计样本 ${(pr.samples_seen / 1e6).toFixed(2)}M · 阶段 ${pr.stage || '--'}${warmTxt}`;
   $('kpiEta').textContent = `下次盲测 u=${pr.next_eval_updates}（余 ${pr.remaining_updates} 步 · ${fmtEta(pr.eta_eval_s)}）`;
+  const evalSpan = Math.max(1, pr.eval_every_updates || (pr.next_eval_updates - pr.last_eval_updates) || 200);
+  const evalDonePct = Math.max(0, Math.min(100, ((pr.updates - pr.last_eval_updates) / evalSpan) * 100));
+  $('evalStepBar').style.width = `${evalDonePct.toFixed(1)}%`;
 
   // Speed & Arch KPI + train/wait split bar
   const tel = d.telemetry;
-  $('hostTag').textContent = `${pr.envs || '--'} envs · ${pr.transport || '--'}`;
-  $('kpiSpeed').textContent = tel.decisions_per_s ? `${fmtNum(Math.round(tel.decisions_per_s))} 步/秒` : '--';
-  $('kpiCtrl').textContent = `控制模块 ${pr.control_modules_count}/12 · 采样权重 ${pr.acting_weights || '--'} · 有效反传 ${tel.kept_samples_per_s ?? '--'}/s`;
-  $('kpiRuntime').textContent = `每步 ${tel.update_s ?? '--'}s（GPU 反传 ${tel.time_train ?? '--'}s / 等采样 ${tel.wait_s ?? '--'}s）`;
+  const epBadge = pr.epochs ? `${pr.epochs}ep` : '';
+  const mtBadge = pr.micro_tokens ? `${Math.round(pr.micro_tokens/1024)}k tok` : '';
+  $('hostTag').textContent = [pr.envs ? `${pr.envs} envs` : '', epBadge, mtBadge].filter(Boolean).join(' · ');
+  $('kpiSpeed').textContent = tel.kept_samples_per_s ? `${fmtNum(Math.round(tel.kept_samples_per_s))} 步/秒` : (tel.decisions_per_s ? `${fmtNum(Math.round(tel.decisions_per_s))} 步/秒` : '--');
+  const pkTxt = tel.peak_decisions_per_s ? ` / 峰值 ${fmtNum(Math.round(tel.peak_decisions_per_s))}` : '';
+  $('kpiCtrl').textContent = `净采样 ${tel.decisions_per_s ? fmtNum(Math.round(tel.decisions_per_s)) : '--'}${pkTxt} · 模块 ${pr.control_modules_count}/12 · ${pr.acting_weights || '--'}`;
+  const busyTxt = tel.gpu_busy_frac != null ? ` · GPU 忙碌 ${(tel.gpu_busy_frac*100).toFixed(0)}%` : '';
+  $('kpiRuntime').textContent = `每轮 ${tel.update_s ?? '--'}s（反传 ${tel.time_train ?? '--'}s / 等采样 ${tel.wait_s ?? '--'}s${busyTxt}）`;
   const trS = tel.time_train || 0, wtS = tel.wait_s || 0;
   const totS = trS + wtS;
   $('timeSplitBar').innerHTML = totS > 0
-    ? `<div style="width:${(trS/totS*100).toFixed(1)}%;background:#56b4ff" title="GPU 训练 ${(trS/totS*100).toFixed(0)}%"></div>` +
+    ? `<div style="width:${(trS/totS*100).toFixed(1)}%;background:#56b4ff" title="GPU 反传 ${(trS/totS*100).toFixed(0)}%"></div>` +
       `<div style="width:${(wtS/totS*100).toFixed(1)}%;background:#fbbf24" title="等待采样 ${(wtS/totS*100).toFixed(0)}%"></div>`
     : '';
 
@@ -1692,27 +2049,35 @@ async function refresh() {
     `<div class="pill ${h.level}" title="${h.hint}"><span class="d"></span><div><div class="t">${h.title}</div><div class="v">${h.value}</div></div></div>`
   ).join('');
 
-  // Charts
+  // Eval chart + recent 6-round comparison table
   $('evalCountTag').textContent = `共 ${d.eval_history.length} 轮`;
-  $('evalChart').innerHTML = renderEvalChart(d.eval_history, tgt, d.specialist_baseline, d.universal_baseline);
+  $('evalChart').innerHTML = renderEvalChart(d.eval_history, tgt, d.specialist_baseline, d.universal_baseline, is2pTarget);
+  $('evalRecentTbl').innerHTML = renderEvalRecentTable(d.eval_history, be);
   $('trainChart').innerHTML = renderTrainChart(d.train_series);
 
-  // Learner & Distillation row
+  // Learner chart (3-tab) + per-screen Critic EV strip
   $('learnerDiagTag').textContent = tel.explained_variance != null ? `EV ${tel.explained_variance.toFixed(3)} · KL ${tel.approx_kl ?? '--'}` : '';
-  $('learnerChart').innerHTML = renderLearnerChart(d.learner_series);
+  $('learnerChart').innerHTML = renderLearnerChart(d.learner_series, learnerTab);
+  $('evKindBox').innerHTML = renderEvByKind(tel.ev_by_kind);
+
+  // Distillation dynamic title & panel
   const dis = d.distillation || {};
+  const dRolesZh = dis.roles_zh || [];
+  $('distilTitle').textContent = (dis.enabled && dRolesZh.length && dRolesZh.length < 6)
+    ? `单教师定向锚定（${dRolesZh.join('+')}）`
+    : '六教师单人蒸馏 & 泛化';
   $('distilTag').textContent = dis.enabled
-    ? `${dis.solo_only ? 'solo-only' : 'per-seat'} · 每 ${dis.every || '--'} 步 · ${dis.ms != null ? dis.ms + 'ms' : '待触发'}`
+    ? `${dis.solo_only ? 'solo-only' : 'per-seat'} · 每 ${dis.every || '--'} 步 · ${dis.ms != null ? (dis.ms/1000).toFixed(1) + 's' : '待触发'}`
     : '未开启';
   $('distilBox').innerHTML = renderDistilPanel(dis, rb);
 
-  // Party breakdown cards (1P / 2P / 3P / 4P, clickable to filter, with target vs actual weight & guardrails)
+  // Party breakdown cards
   const bp = ws.by_party || {};
   $('partyCards').innerHTML = ['1p', '2p', '3p', '4p'].filter(k => bp[k]).map(k => {
     const v = bp[k];
     const isAct = partyFilter === k;
     const minGuard = k === '3p' ? gr.min_3p_wr : (k === '4p' ? gr.min_4p_wr : null);
-    const guardBadge = minGuard ? `<span>红线 ${Math.round(minGuard*100)}%</span>` : (k === '1p' ? '<span>教师锚定</span>' : '');
+    const guardBadge = minGuard ? `<span>红线 ${Math.round(minGuard*100)}%</span>` : (k === '1p' ? `<span>${dRolesZh.length ? dRolesZh.join('+')+'锚定' : '教师锚定'}</span>` : '');
     const decTxt = v.decision_share != null ? ` · 步数 ${(v.decision_share*100).toFixed(1)}%` : '';
     const wInfo = v.target_weight ? `局数目标 ${(v.target_weight*100).toFixed(1)}% · 实际 ${(v.actual_share*100).toFixed(1)}%${decTxt}` : `局数 ${(v.actual_share*100).toFixed(1)}%${decTxt}`;
     return `<div class="pcard ${isAct ? 'active' : ''}" data-party="${k}" title="点击筛选 ${k.toUpperCase()} 对局">
@@ -1728,7 +2093,7 @@ async function refresh() {
     });
   }
 
-  // 2P heatmap (shown when 2P data exists and filter is all or 2p)
+  // 2P heatmap & strongest/weakest tables
   const showHm = d.heatmap_2p && d.heatmap_2p.length && (partyFilter === 'all' || partyFilter === '2p');
   $('heatmapBox').innerHTML = showHm ? renderHeatmap(d.heatmap_2p, d.role_stats) : '';
   $('lineupTables').innerHTML =
@@ -1767,13 +2132,7 @@ async function refresh() {
   ).join('') || '<div class="muted">暂无败局数据</div>';
 
   // Recent feed
-  $('feedBox').innerHTML = `<table class="tbl"><thead><tr><th>时间</th><th>人数</th><th>来源</th><th>阵容</th><th>结果</th><th>楼层</th><th>击杀者</th><th>步数</th><th>用时</th></tr></thead><tbody>` +
-    (d.recent_feed || []).map(e => {
-      const pCls = partyTagClass(e.party);
-      return `<tr><td class="muted">${e.ts}</td><td><span class="tag ${pCls}">${e.party}</span></td><td><span class="tag src">${e.source_zh}</span></td>` +
-             `<td>${e.lineup_zh}</td><td><span class="tag ${e.win?'win':'loss'}">${e.win?'胜':'负'}</span></td>` +
-             `<td>${e.floor}F</td><td class="muted">${e.killer || '--'}</td><td>${e.decisions}</td><td class="muted">${e.seconds}s</td></tr>`;
-    }).join('') + `</tbody></table>`;
+  $('feedBox').innerHTML = renderFeed(d.recent_feed);
 }
 
 $('runSelect').addEventListener('change', e => {
@@ -1788,10 +2147,52 @@ $('partyBtns').addEventListener('click', e => {
   if (e.target.tagName !== 'BUTTON') return;
   setPartyFilter(e.target.dataset.p);
 });
+$('learnerTabs').addEventListener('click', e => {
+  if (e.target.tagName !== 'BUTTON') return;
+  learnerTab = e.target.dataset.tab;
+  for (const b of $('learnerTabs').querySelectorAll('button')) b.classList.toggle('active', b.dataset.tab === learnerTab);
+  if (lastData) $('learnerChart').innerHTML = renderLearnerChart(lastData.learner_series, learnerTab);
+});
+$('feedTabs').addEventListener('click', e => {
+  if (e.target.tagName !== 'BUTTON') return;
+  feedSrcFilter = e.target.dataset.src;
+  for (const b of $('feedTabs').querySelectorAll('button')) b.classList.toggle('active', b.dataset.src === feedSrcFilter);
+  if (lastData) $('feedBox').innerHTML = renderFeed(lastData.recent_feed);
+});
 $('refreshBtn').addEventListener('click', async () => { await loadRuns(); await refresh(); });
 $('pauseBtn').addEventListener('click', () => {
   paused = !paused;
-  $('pauseBtn').textContent = paused ? '▶ 继续' : '⏸ 暂停';
+  $('pauseBtn').textContent = paused ? '▶ 继续刷新' : '⏸ 暂停刷新';
+});
+$('trainCtrlBtn').addEventListener('click', async () => {
+  const btn = $('trainCtrlBtn');
+  const action = btn.dataset.action;
+  if (!currentRun || !action) return;
+  if (action === 'pause') {
+    const ok = confirm(`确定要暂停 ${currentRun} 的训练吗？\n\n将向训练进程发送 SIGINT 优雅保存 latest.pt 并释放全部 GPU 显存与宿主内存（约需 20–60 秒），之后可随时点击「恢复训练」无损续训。`);
+    if (!ok) return;
+  }
+  btn.disabled = true;
+  btn.textContent = action === 'pause' ? '⏳ 发送暂停中...' : '⏳ 正在恢复...';
+  try {
+    const res = await fetch('/api/control', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({run: currentRun, action}),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) throw new Error(out.error || `HTTP ${res.status}`);
+    const ib = $('infoBanner');
+    ib.textContent = `✓ ${out.message || (action === 'pause' ? '已请求暂停训练' : '已请求恢复训练')}`;
+    ib.style.display = 'block';
+    setTimeout(() => { ib.style.display = 'none'; }, 10000);
+    await refresh();
+  } catch (err) {
+    const eb = $('errBanner');
+    eb.textContent = `⚠ 操作失败：${err.message}`;
+    eb.style.display = 'block';
+    btn.disabled = false;
+  }
 });
 
 (async () => {
@@ -1810,6 +2211,111 @@ $('pauseBtn').addEventListener('click', () => {
 """
 
 
+def pause_training_run(run_dir: Path) -> dict[str, Any]:
+    """Create ``<run_dir>/PAUSED`` sentinel and gracefully signal ``spire.train`` (SIGINT) to save & exit."""
+    run_name = run_dir.name
+    pause_file = run_dir / "PAUSED"
+    payload = {
+        "paused_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "t": round(time.time(), 3),
+        "source": "coop_monitor",
+    }
+    tmp = pause_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, pause_file)
+
+    proc = _detect_run_processes(run_name)
+    if proc["eval_pids"] and not proc["trainer_pids"]:
+        return {
+            "ok": True,
+            "status": "paused_after_eval",
+            "message": "已写入暂停标记；当前盲测结束后 Autopilot 将保持暂停，不再拉起训练器。",
+        }
+    train_pids = list(proc["trainer_pids"])
+    if train_pids:
+        def _signal_async() -> None:
+            for pid in train_pids:
+                try:
+                    os.kill(pid, signal.SIGINT)
+                except OSError:
+                    pass
+
+        threading.Thread(target=_signal_async, daemon=True).start()
+        return {
+            "ok": True,
+            "status": "pausing",
+            "trainer_pids": train_pids,
+            "message": f"已写入 PAUSED 标记并向训练进程 (PID {train_pids[0]}) 发送 SIGINT，正在落盘 latest.pt 并释放 GPU 与宿主（约 20–60 秒）。",
+        }
+    return {
+        "ok": True,
+        "status": "paused",
+        "message": "已进入暂停状态（训练器未在运行，Autopilot 将保持待命）。",
+    }
+
+
+def resume_training_run(run_dir: Path, *, run_root: Path | None = None) -> dict[str, Any]:
+    """Remove ``<run_dir>/PAUSED`` sentinel; auto-launch autopilot if neither autopilot nor trainer is running."""
+    run_name = run_dir.name
+    root = (run_root or run_dir.parent).resolve()
+    (run_dir / "PAUSED").unlink(missing_ok=True)
+    proc = _detect_run_processes(run_name)
+    if proc["trainer_pids"]:
+        return {"ok": True, "status": "running", "message": "已清除暂停标记，训练进程仍在运行。"}
+    if proc["autopilot_pids"]:
+        return {
+            "ok": True,
+            "status": "resuming",
+            "message": f"已解除暂停，Autopilot (PID {proc['autopilot_pids'][0]}) 将在数秒内以 --resume 自动恢复训练。",
+        }
+    state = _read_json(run_dir / "autopilot_state.json")
+    profile = str(state.get("profile") or "full_universal_wsl")
+    sampling = _read_json(run_dir / "sampling.active.json") or _read_json(run_dir / "sampling.json")
+    party_mode = _infer_party_mode(state, sampling, proc, {})
+    cmd = [
+        sys.executable,
+        "-m",
+        "sts2_rl.spirenet_coop_autopilot",
+        "--run-name",
+        run_name,
+        "--run-root",
+        str(root),
+        "--profile",
+        profile,
+        "--party-mode",
+        party_mode,
+        "--eval-device",
+        "cuda",
+        "--eval-pause-trainer",
+        "--eval-games",
+        "400",
+        "--eval-workers",
+        "48",
+        "--eval-every-updates",
+        "200",
+    ]
+    if party_mode == "mixed" and profile == "full_universal_wsl":
+        cmd += ["--target-2p-win-rate", "0.80"]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "python")
+    env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(REPO_ROOT / "artifacts" / "torch_compile_cache"))
+    env.setdefault("SPIRE_LEARNER_MAX_QUEUED_STEPS", "2")
+    log_path = run_dir / "autopilot_stdout.log"
+    popen_kw: dict[str, Any] = {"cwd": str(REPO_ROOT / "python"), "env": env}
+    if sys.platform == "win32":
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        popen_kw["start_new_session"] = True
+    with log_path.open("a", encoding="utf-8") as fh:
+        child = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, **popen_kw)
+    return {
+        "ok": True,
+        "status": "launched",
+        "autopilot_pid": child.pid,
+        "message": f"已重新拉起 Autopilot (PID {child.pid}, profile={profile}) 并以 --resume 恢复训练。",
+    }
+
+
 def make_handler(run_root: Path, default_run: str | None) -> type[BaseHTTPRequestHandler]:
     class MonitorHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1823,6 +2329,32 @@ def make_handler(run_root: Path, default_run: str | None) -> type[BaseHTTPReques
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/control":
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(min(max(length, 0), 65536)).decode("utf-8")
+                body = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                self._send_json({"ok": False, "error": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+                return
+            req_run = str(body.get("run") or default_run or "").strip()
+            action = str(body.get("action") or "").strip().lower()
+            safe_name = Path(req_run).name
+            target = (run_root / safe_name).resolve()
+            if not safe_name or target.parent != run_root.resolve() or not target.is_dir():
+                self._send_json({"ok": False, "error": f"Unknown run: {req_run}"}, HTTPStatus.NOT_FOUND)
+                return
+            if action == "pause":
+                self._send_json(pause_training_run(target))
+            elif action == "resume":
+                self._send_json(resume_training_run(target, run_root=run_root))
+            else:
+                self._send_json({"ok": False, "error": f"Unsupported action: {action!r}"}, HTTPStatus.BAD_REQUEST)
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)

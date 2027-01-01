@@ -1047,6 +1047,15 @@ def test_2p_curriculum_solo_anchor_share_prioritizes_weak_roles() -> None:
     assert sum(duo.values()) == pytest.approx(0.85, abs=1e-3)
     assert solo["FOOL"] > solo["REGENT"] * 1.5
 
+    # Focused single-role anchor puts 100% of solo_anchor_share on that role alone.
+    _, samp_fool, _ = compute_curriculum_stage_and_sampling(
+        eps, current_stage="hard_lineup_mining_100pct", best_eval_wr=0.69, party_mode="mixed",
+        solo_anchor_share=0.05, solo_anchor_roles=["FOOL"], focus_2p=True,
+    )
+    solo_f = {lu: w for lu, w in samp_fool["lineups"] if "+" not in lu}
+    assert list(solo_f.keys()) == ["FOOL"]
+    assert solo_f["FOOL"] == pytest.approx(0.05, abs=1e-4)
+
 
 def test_mixed_focus_2p_curriculum_and_3p_4p_dip_guard() -> None:
     # Steady state (3P ~91%, 4P ~95%): step-normalized co-op budget targets 72% 2P / 14% 3P / 14% 4P
@@ -1268,6 +1277,28 @@ def test_assess_hardware_efficiency_detects_wddm_swap_and_throughput_collapse() 
     )
     assert d_ok["degraded"] is False and d_ok["baseline_update_s"] == pytest.approx(35.0)
 
+    # Low-VRAM small-batch bf16 profile (43% VRAM, normal update cadence) and light WSL background
+    # swap_out (<4 MB/s with >=3 GB RAM available) must NOT falsely trip restarts.
+    low_vram_small_batch = {
+        "vram_used_mb": 5300.0, "vram_total_mb": 12227.0,
+        "gpu_util": 99.0, "mem_util": 14.0, "power_w": 90.0,
+    }
+    d_no_false_trip = assess_hardware_efficiency(
+        gpu=low_vram_small_batch, mem_avail_gb=3.5, pswpout_kb_s=2000.0,
+        recent_trains=[{"stage_us": {"gpu": 3200.0}}] * 4, recent_learners=learners,
+        state=state, uptime_s=650.0, now=1650.0,
+    )
+    assert d_no_false_trip["degraded"] is False and d_no_false_trip["streak"] == 0
+
+    # Heavy swap thrashing (>=4 MB/s with <3 GB available) still trips.
+    d_heavy_swap = assess_hardware_efficiency(
+        gpu=healthy_gpu, mem_avail_gb=2.4, pswpout_kb_s=5000.0,
+        recent_trains=[{"stage_us": {"gpu": 250.0}}] * 4, recent_learners=learners,
+        state=state, uptime_s=680.0, now=1680.0,
+    )
+    assert d_heavy_swap["degraded"] is True and any("swap_out" in r for r in d_heavy_swap["reasons"])
+    state["hw_degraded_streak"] = 0
+
     # Whole-card VRAM at ~88% (e.g. Windows desktop + trainer under 80% cap) with healthy bandwidth/power/speed
     # must NOT falsely trip a restart, whereas >=94% near-OOM or trainer_vram >=84% does.
     desktop_busy_gpu = {**healthy_gpu, "vram_used_mb": 10800.0}
@@ -1370,6 +1401,124 @@ def test_coop_monitor_exposes_decision_share_macro_2p_drift_and_wddm_lights(
     assert lights_by_title["CUDA 图池"]["level"] == "bad"
     assert lights_by_title["系统可用内存"]["level"] == "bad"  # Swap 3.5 GB >= 3.0 GB
     assert lights_by_title["配置漂移提示"]["level"] == "warn"
+
+
+def test_coop_monitor_multi_epoch_throughput_single_role_distil_and_ev_by_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sts2_rl import coop_monitor as cm
+
+    run_dir = tmp_path / "spirenet_coop_ep2_test"
+    run_dir.mkdir()
+    (run_dir / "autopilot_state.json").write_text(json.dumps({
+        "stage": "hard_lineup_mining_100pct",
+        "profile": "full_universal_wsl",
+        "latest_updates": 2902,
+    }), encoding="utf-8")
+    (run_dir / "config.json").write_text(json.dumps({
+        "model": {"coop_control_v1": True},
+        "hosts": {"envs_per_actor": 48, "transport": "pipe"},
+        "learner": {"acting_weights": "ema", "micro_tokens": 12288},
+        "ppo": {"lr": 1e-5, "epochs": 2, "seat_distil_dir": "/tmp/v22",
+                "seat_distil_coef": 0.4, "seat_distil_v_coef": 0.0,
+                "seat_distil_solo_only": True, "seat_distil_roles": ["FOOL"],
+                "seat_distil_rows": 320, "seat_distil_every": 4},
+    }), encoding="utf-8")
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"kind": "train", "t": 100.0, "decisions_per_s": 360.0, "host_latency_ms_p99": 15.0},
+        {"kind": "train", "t": 115.0, "decisions_per_s": 1150.0, "host_latency_ms_p99": 14.0},
+        {"kind": "learner", "t": 100.0, "updates": 2901, "samples_seen": 90_000_000, "samples": 49152, "kept": 40000,
+         "epochs_done": 2.0, "approx_kl": 0.005, "explained_variance": 0.86, "time_train": 75.0, "wait_s": 25.0,
+         "cuda_reserved_mb": 5800.0,
+         "stepper": {"graphs": True, "captures": 45, "graph_shapes": 19, "superseded_graphs": 10, "pool_reclaims": 1}},
+        {"kind": "learner", "t": 200.0, "updates": 2902, "samples_seen": 90_049_152, "samples": 49152, "kept": 40000,
+         "epochs_done": 2.0, "approx_kl": 0.005, "explained_variance": 0.88, "time_train": 75.0, "wait_s": 25.0,
+         "explained_variance_by_kind": {"COMBAT": 0.96, "CARD_REWARD": 0.71, "SHOP": 0.72},
+         "cuda_reserved_mb": 5900.0,
+         "seat_distil": {"rows": 320, "solo_only": True, "kl": 0.16, "v_mse": 0.0, "agree": 0.79,
+                         "lr_scale": 1.0, "step_kl": 0.003, "ms": 8200, "kl_by_character": {"FOOL": 0.16}},
+         "stepper": {"graphs": True, "captures": 48, "graph_shapes": 19, "superseded_graphs": 12, "pool_reclaims": 1}},
+    ]) + "\n", encoding="utf-8")
+    # Low-VRAM small-batch bf16 reading must NOT trip WDDM red light
+    monkeypatch.setattr(cm, "_gpu_info", lambda: {
+        "name": "RTX 5070", "mem_used_mb": 7800, "mem_total_mb": 12227,
+        "util_pct": 99, "mem_util_pct": 14, "power_w": 92.0, "temp_c": 58,
+    })
+    monkeypatch.setattr(cm, "_mem_info_gb", lambda: {"MemTotal": 27.0, "MemAvailable": 4.0, "SwapTotal": 8.0, "SwapFree": 7.5})
+
+    snap = cm.build_dashboard_snapshot(run_dir, run_root=tmp_path)
+    assert snap["telemetry"]["epochs"] == 2
+    assert snap["telemetry"]["kept_samples_per_s"] == pytest.approx(800.0)  # 40000 * 2 / 100s
+    assert snap["telemetry"]["gpu_busy_frac"] == pytest.approx(0.75)
+    assert [x["kind"] for x in snap["telemetry"]["ev_by_kind"]] == ["COMBAT", "CARD_REWARD", "SHOP"]
+    assert snap["distillation"]["roles"] == ["FOOL"]
+    assert [c["role"] for c in snap["distillation"]["by_character"]] == ["FOOL"]
+    lights = {h["title"]: h for h in snap["health"]}
+    assert lights["有效反传"]["level"] == "ok"
+    assert lights["采样吞吐"]["level"] == "ok"
+    assert lights["GPU 显存 / 功耗"]["level"] == "ok"
+    assert lights["CUDA 图池"]["level"] == "ok"
+    assert "定向蒸馏 (愚者)" in lights
+
+
+def test_coop_monitor_pause_and_resume_training_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sts2_rl import coop_monitor as cm
+    from sts2_rl import spirenet_coop_autopilot as ap
+
+    run_dir = tmp_path / "spirenet_coop_pause_test"
+    run_dir.mkdir()
+    (run_dir / "autopilot_state.json").write_text(json.dumps({
+        "stage": "hard_lineup_mining_100pct",
+        "profile": "full_universal_wsl",
+        "latest_updates": 2900,
+    }), encoding="utf-8")
+
+    proc_state = {"trainer_pids": [424242], "autopilot_pids": [515151], "eval_pids": [],
+                  "eval_every_updates": 200, "target_win_rate": None, "target_2p_win_rate": 0.80, "party_mode_arg": "mixed"}
+    monkeypatch.setattr(cm, "_detect_run_processes", lambda _name: dict(proc_state))
+    signaled: list[tuple[int, int]] = []
+    monkeypatch.setattr(cm.os, "kill", lambda pid, sig: signaled.append((pid, int(sig))))
+
+    res_p = cm.pause_training_run(run_dir)
+    assert res_p["ok"] is True and res_p["status"] == "pausing"
+    assert (run_dir / "PAUSED").is_file()
+    # Wait briefly for async SIGINT thread
+    for _ in range(20):
+        if signaled:
+            break
+        time.sleep(0.01)
+    assert signaled == [(424242, int(cm.signal.SIGINT))]
+
+    snap_pausing = cm.build_dashboard_snapshot(run_dir, run_root=tmp_path)
+    assert snap_pausing["phase"]["code"] == "pausing"
+    assert snap_pausing["control"]["pausing"] is True and snap_pausing["control"]["can_pause"] is False
+
+    # Once trainer exits, phase switches to paused and resume button activates
+    proc_state["trainer_pids"] = []
+    snap_paused = cm.build_dashboard_snapshot(run_dir, run_root=tmp_path)
+    assert snap_paused["phase"]["code"] == "paused"
+    assert snap_paused["control"]["paused"] is True and snap_paused["control"]["can_resume"] is True
+
+    # Autopilot honors PAUSED sentinel: stops any trainer and does NOT relaunch
+    stops: list[int] = []
+    launches: list[int] = []
+    monkeypatch.setattr(ap, "_spire_train_pids", lambda *_: [424242])
+    monkeypatch.setattr(ap, "_terminate_run_processes", lambda *_: stops.append(1) or True)
+    monkeypatch.setattr(ap, "_launch_trainer", lambda *_, **__: launches.append(1))
+    monkeypatch.setattr("sys.argv", [
+        "autopilot", "--run-name", run_dir.name, "--run-root", str(tmp_path),
+        "--profile", "full_universal_wsl", "--party-mode", "mixed", "--once",
+    ])
+    assert ap.main() == 0
+    assert stops == [1] and launches == []
+    assert json.loads((run_dir / "autopilot_state.json").read_text(encoding="utf-8"))["paused"] is True
+
+    # Resume clears PAUSED sentinel and hands back to live autopilot
+    res_r = cm.resume_training_run(run_dir, run_root=tmp_path)
+    assert res_r["ok"] is True and res_r["status"] == "resuming"
+    assert not (run_dir / "PAUSED").exists()
 
 
 def test_rollback_lowers_sub_1e5_lr_and_persists_state(
