@@ -23,7 +23,8 @@ PYTHONPATH=python .venv/bin/python -m sts2_rl.spirenet_coop_autopilot --run-name
 PYTHONPATH=python .venv/bin/python -m sts2_rl.coop_monitor --port 8765   # http://127.0.0.1:8765/
 ```
 
-See [docs/SPIRENET_COOP.md](docs/SPIRENET_COOP.md) and [docs/MONITORING.md](docs/MONITORING.md) (Chinese).
+See [docs/README.md](docs/README.md) for the documentation index (Chinese): [docs/TRAINING_REPORT.md](docs/TRAINING_REPORT.md),
+[docs/SPIRENET_COOP.md](docs/SPIRENET_COOP.md) and [docs/MONITORING.md](docs/MONITORING.md).
 
 ## Model store
 

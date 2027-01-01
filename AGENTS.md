@@ -22,4 +22,5 @@ cd python && python -m pytest -q && cd ..
 
 | 任务 | 入口 | 修改前必读 |
 |---|---|---|
-| 训练 / 评估 / 监控 / 模型库 | `python/sts2_rl/`、`configs/coop/`、`third_party/spirenet/` | `docs/SPIRENET_COOP.md`、`docs/MONITORING.md` |
+| 训练 / 评估 / 监控 / 模型库 | `python/sts2_rl/`、`configs/coop/`、`third_party/spirenet/` | `docs/README.md`、`docs/SPIRENET_COOP.md`、`docs/MONITORING.md` |
+| 阶段结论 / 实验记录 / 研究报告 | `docs/TRAINING_REPORT.md` | `docs/TRAINING_REPORT.md`、`docs/SPIRENET_COOP.md` |
